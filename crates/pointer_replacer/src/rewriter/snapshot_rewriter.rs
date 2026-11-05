@@ -99,6 +99,8 @@ pub(crate) struct GeneratedSnapshot {
 pub(crate) struct SnapshotIsolationResult {
     pub(crate) changed: bool,
     pub(crate) generated: Vec<GeneratedSnapshot>,
+    /// Evaluation sidecar: every introduced `let` as (caller, name).
+    pub(crate) fresh: Vec<(LocalDefId, String)>,
 }
 
 /// The source-level debug name of an unprojected local, if the body has one
@@ -432,6 +434,7 @@ pub(crate) fn apply_snapshot_isolation(
         return SnapshotIsolationResult {
             changed: false,
             generated: Vec::new(),
+            fresh: Vec::new(),
         };
     }
     let mut by_caller: FxHashMap<LocalDefId, Vec<&SiteRewrite>> = FxHashMap::default();
@@ -447,11 +450,13 @@ pub(crate) fn apply_snapshot_isolation(
         snap_counter: 0,
         changed: false,
         generated: Vec::new(),
+        fresh: Vec::new(),
     };
     visitor.visit_crate(krate);
     SnapshotIsolationResult {
         changed: visitor.changed,
         generated: visitor.generated,
+        fresh: visitor.fresh,
     }
 }
 
@@ -465,6 +470,7 @@ struct EmitVisitor<'a> {
     snap_counter: usize,
     changed: bool,
     generated: Vec<GeneratedSnapshot>,
+    fresh: Vec<(LocalDefId, String)>,
 }
 
 impl MutVisitor for EmitVisitor<'_> {
@@ -532,7 +538,7 @@ impl EmitVisitor<'_> {
             // it, so a mutable call downstream of the length argument cannot
             // change what gets snapshotted.
             let runtime_capture = site.runtime_len.as_ref().map(|runtime| {
-                let name = self.fresh_len_name();
+                let name = self.fresh_len_name(site.caller);
                 let source_name = &runtime.source_name;
                 inserts.push(utils::stmt!("let {name} = {source_name};"));
                 *call_args[runtime.arg_index] = utils::expr!("{name}");
@@ -548,7 +554,7 @@ impl EmitVisitor<'_> {
                         elem_ty,
                         elems,
                     } => {
-                        let name = self.fresh_name();
+                        let name = self.fresh_name(site.caller);
                         let origin_name = source_name.clone().or_else(|| {
                             plain_ident_name(&call_args[*arg_index]).map(str::to_owned)
                         });
@@ -589,7 +595,7 @@ impl EmitVisitor<'_> {
                         let name = match &shared_whole {
                             Some(name) => name.clone(),
                             None => {
-                                let name = self.fresh_name();
+                                let name = self.fresh_name(site.caller);
                                 self.generated.push(GeneratedSnapshot {
                                     function: site.function,
                                     name: name.clone(),
@@ -618,7 +624,7 @@ impl EmitVisitor<'_> {
                         let len = runtime_capture
                             .as_ref()
                             .expect("runtime copy has a site length capture");
-                        let name = self.fresh_name();
+                        let name = self.fresh_name(site.caller);
                         let origin_name = source_name.clone().or_else(|| {
                             plain_ident_name(&call_args[*arg_index]).map(str::to_owned)
                         });
@@ -651,15 +657,17 @@ impl EmitVisitor<'_> {
         inserts
     }
 
-    fn fresh_name(&mut self) -> String {
+    fn fresh_name(&mut self, caller: LocalDefId) -> String {
         let name = format!("__crat_snap_{}", self.snap_counter);
         self.snap_counter += 1;
+        self.fresh.push((caller, name.clone()));
         name
     }
 
-    fn fresh_len_name(&mut self) -> String {
+    fn fresh_len_name(&mut self, caller: LocalDefId) -> String {
         let name = format!("__crat_snap_len_{}", self.snap_counter);
         self.snap_counter += 1;
+        self.fresh.push((caller, name.clone()));
         name
     }
 

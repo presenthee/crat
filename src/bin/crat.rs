@@ -599,8 +599,11 @@ fn main() {
                 if config.verbose {
                     println!("Pointer: rewrite struct parameter fields");
                 }
-                let (s, changed, field_specs) = run_compiler_on_path(&file, |tcx| {
-                    pointer_replacer::rewrite_struct_param_fields(&config.pointer, tcx)
+                let (s, changed, field_specs, field_prov) = run_compiler_on_path(&file, |tcx| {
+                    pointer_replacer::rewrite_struct_param_fields_with_provenance(
+                        &config.pointer,
+                        tcx,
+                    )
                 })
                 .unwrap();
                 if !field_specs.is_empty() {
@@ -627,6 +630,13 @@ fn main() {
                     &config.pointer,
                     &checkpoint_source,
                 );
+                let mut records = field_prov;
+                records.extend(gated.provenance.iter().cloned());
+                std::fs::write(
+                    dir.join("pointer_provenance.json"),
+                    serde_json::to_string_pretty(&records).unwrap(),
+                )
+                .unwrap();
                 std::fs::write(&file, gated.source).unwrap();
 
                 if config.verbose {

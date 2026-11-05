@@ -36,8 +36,9 @@ pub use rewriter::{
         CandidateId, CandidateMeasurement, ProfitabilityDecision, ProfitabilityMetric,
         ProfitabilityMetrics, RejectionReason,
     },
-    replace_local_borrows, rewrite_aliasing, rewrite_array_local_provenance, rewrite_epoch_split,
-    rewrite_struct_arrays, rewrite_struct_param_fields, run_gated_pointer_prepasses,
+    provenance, replace_local_borrows, rewrite_aliasing, rewrite_array_local_provenance,
+    rewrite_epoch_split, rewrite_struct_arrays, rewrite_struct_param_fields,
+    rewrite_struct_param_fields_with_provenance, run_gated_pointer_prepasses,
 };
 
 #[cfg(test)]

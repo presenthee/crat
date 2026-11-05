@@ -39,6 +39,7 @@ use crate::{
             ArtifactFate, ArtifactFootprint, ArtifactId, ArtifactOwnership, CandidateId,
             LineageCatalog, SourceBindingKey,
         },
+        provenance::{self, ProvenanceRecord},
     },
     utils::rustc::RustProgram,
 };
@@ -139,6 +140,7 @@ pub(crate) struct ArrayLocalRewriteResult {
     pub changed: bool,
     pub candidates: Vec<ArrayLocalCandidateRecord>,
     pub artifacts: Vec<ArtifactFootprint>,
+    pub provenance: Vec<ProvenanceRecord>,
 }
 
 #[derive(Default, Clone)]
@@ -564,7 +566,7 @@ pub(crate) fn apply_array_local_index_rewrite_with_allowlist<'tcx>(
     lineage: &LineageCatalog,
 ) -> ArrayLocalRewriteResult {
     let mut trace = RewriteTrace::from_env();
-    let (changed, candidates) = apply_array_local_index_rewrite_inner(
+    let (changed, candidates, provenance) = apply_array_local_index_rewrite_inner(
         krate,
         input,
         provenances,
@@ -587,6 +589,7 @@ pub(crate) fn apply_array_local_index_rewrite_with_allowlist<'tcx>(
         changed,
         candidates,
         artifacts,
+        provenance,
     }
 }
 
@@ -603,7 +606,7 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
     accepted: Option<&FxHashSet<CandidateId>>,
     lineage: &LineageCatalog,
     trace: &mut RewriteTrace,
-) -> (bool, Vec<ArrayLocalCandidateRecord>) {
+) -> (bool, Vec<ArrayLocalCandidateRecord>, Vec<ProvenanceRecord>) {
     let mut origin_reporter = trace
         .is_enabled()
         .then(|| AnonymousOriginReporter::new(krate, ast_to_hir, input.tcx));
@@ -630,7 +633,7 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
     );
     retain_complete_groups(&mut plan, trace);
     if plan.by_hir_id.is_empty() {
-        return (false, build_candidate_records(&plan));
+        return (false, build_candidate_records(&plan), Vec::new());
     }
 
     let mut rewritten_krate = krate.clone();
@@ -641,14 +644,15 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
         introduced_hir_ids: FxHashSet::default(),
         changed: false,
         trace,
+        provenance: Vec::new(),
     };
     visitor.visit_crate(&mut rewritten_krate);
     if !visitor.groups_applied_completely() {
-        return (false, visitor.failed_application_records());
+        return (false, visitor.failed_application_records(), Vec::new());
     }
     let candidates = build_candidate_records(&visitor.plan);
     *krate = rewritten_krate;
-    (visitor.changed, candidates)
+    (visitor.changed, candidates, visitor.provenance)
 }
 
 #[cfg(test)]
@@ -668,7 +672,7 @@ pub(crate) fn apply_array_local_index_rewrite_traced<'tcx>(
     Vec<ArrayLocalCandidateRecord>,
 ) {
     let mut trace = RewriteTrace::for_test(enabled);
-    let (_, candidates) = apply_array_local_index_rewrite_inner(
+    let (_, candidates, _) = apply_array_local_index_rewrite_inner(
         krate,
         input,
         provenances,
@@ -3809,6 +3813,8 @@ struct ArrayLocalIndexRewriteVisitor<'a, 'tcx> {
     introduced_hir_ids: FxHashSet<HirId>,
     changed: bool,
     trace: &'a mut RewriteTrace,
+    // evaluation sidecar: one record per pointer `let` renamed to its index
+    provenance: Vec<ProvenanceRecord>,
 }
 
 impl ArrayLocalIndexRewriteVisitor<'_, '_> {
@@ -4247,6 +4253,11 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
         local.ty = Some(index_ty(rewrite.nullable));
         *init = P(new_init);
         self.introduced_hir_ids.insert(hir_id);
+        self.provenance.push(provenance::record(
+            provenance::ARRAY_INDEX,
+            None,
+            Some(provenance::local_key(self.tcx, hir_id.owner.def_id, hir_id)),
+        ));
         self.trace.record(
             hir_id.owner.def_id,
             TraceSubject::Member(rewrite.source_name.clone()),

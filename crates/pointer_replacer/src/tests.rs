@@ -15033,3 +15033,214 @@ fn test_eval_cursor_as_slice_local() {
     let (off, _) = rewrite_with_config(EVAL_NEG_LOCAL_FIXTURE, &disabled(&["cursor-as-slice"]));
     assert!(!off.contains("SliceCursor"), "{off}");
 }
+
+// ---- evaluation provenance sidecar ----
+use crate::rewriter::provenance::{DeclKey, ProvenanceRecord};
+
+fn key(kind: &'static str, owner: &str, name: &str, idx: &str) -> DeclKey {
+    DeclKey {
+        kind,
+        owner: owner.into(),
+        name: name.into(),
+        idx: idx.into(),
+    }
+}
+
+const EVAL_GUARD_FIXTURE: &str = r#"
+use ::libc;
+#[repr(C)]
+pub struct st {
+    pub lookup: [u16; 4],
+    pub lit: [u32; 4],
+}
+pub unsafe extern "C" fn inner(mut s: *mut st) -> libc::c_int {
+    if !s.is_null() {
+        (*s).lookup[1] = 2 as u16;
+    }
+    return 0 as libc::c_int;
+}
+pub unsafe extern "C" fn outer(mut s: *mut st, mut tree: *mut u32) -> libc::c_int {
+    (*s).lookup[0] = 1 as u16;
+    *tree.offset(0) = 0 as u32;
+    return inner(s);
+}
+pub unsafe extern "C" fn top(mut s: *mut st) -> libc::c_int {
+    return outer(s, ((*s).lit).as_mut_ptr());
+}
+pub unsafe extern "C" fn stray(mut s: *mut st, mut flag: libc::c_int) -> libc::c_int {
+    let mut p: *mut st = 0 as *mut st;
+    if flag != 0 {
+        p = s;
+    }
+    return inner(p);
+}
+"#;
+
+const EVAL_RENAME_FIXTURE: &str = r#"
+use ::libc;
+#[repr(C)]
+pub struct st {
+    pub lookup: [u16; 4],
+    pub lit: [u32; 4],
+}
+pub unsafe extern "C" fn build(mut s: *mut st, mut tree: *mut u32) -> libc::c_int {
+    if !s.is_null() {
+        (*s).lookup[0] = 1 as u16;
+    }
+    *tree.offset(0) = 0 as u32;
+    return 0 as libc::c_int;
+}
+pub unsafe extern "C" fn fixed(mut s: *mut st) -> libc::c_int {
+    return build(s, ((*s).lit).as_mut_ptr());
+}
+"#;
+
+#[test]
+fn test_eval_provenance_epoch_split() {
+    let code = r#"
+pub unsafe extern "C" fn f(mut a: *mut i8, mut b: *mut i8) -> *mut i8 {
+    let mut x: *mut i8 = 0 as *mut i8;
+    x = a;
+    let _c: i8 = *x;
+    x = b;
+    return x;
+}
+"#;
+    let r = ::utils::compilation::run_compiler_on_str(code, |tcx| {
+        crate::rewriter::rewrite_epoch_split_with_allowlist(&Config::default(), tcx, None)
+    })
+    .unwrap();
+    for n in ["x_0", "x_1"] {
+        assert!(
+            r.provenance.contains(&ProvenanceRecord {
+                stage: 2,
+                rewrite: "epoch-split",
+                derived: Some(key("local", "f", n, "0")),
+                origin: Some(key("local", "f", "x", "0")),
+            }),
+            "{:?}",
+            r.provenance
+        );
+    }
+}
+
+#[test]
+fn test_eval_provenance_snapshot() {
+    let r = ::utils::compilation::run_compiler_on_str(EVAL_SNAPSHOT_FIXTURE, |tcx| {
+        crate::rewriter::rewrite_aliasing_with_lineage(
+            &Config::default(),
+            tcx,
+            &crate::rewriter::profitability::LineageCatalog::default(),
+        )
+    })
+    .unwrap();
+    assert!(
+        r.provenance.iter().any(|p| p.stage == 3
+            && p.rewrite == "snapshot"
+            && p.origin.is_none()
+            && p.derived
+                .as_ref()
+                .is_some_and(|d| d.owner == "driver" && d.name.starts_with("__crat_snap_"))),
+        "{:?}",
+        r.provenance
+    );
+}
+
+#[test]
+fn test_eval_provenance_array_index_removed() {
+    let code = r#"
+pub unsafe fn foo(mut p: *mut i32) -> i32 {
+    let mut q: *mut i32 = p.offset(3);
+    *p = 1;
+    *q = 3;
+    *q
+}
+"#;
+    let r = rewrite_array_local_provenance_with_allowlist(
+        code,
+        None,
+        &crate::rewriter::profitability::LineageCatalog::default(),
+    );
+    assert!(
+        r.provenance.contains(&ProvenanceRecord {
+            stage: 4,
+            rewrite: "array-index",
+            derived: None,
+            origin: Some(key("local", "foo", "q", "0")),
+        }),
+        "{:?}",
+        r.provenance
+    );
+}
+
+#[test]
+fn test_eval_provenance_field_spec_guard() {
+    let (_, _, _, prov) = ::utils::compilation::run_compiler_on_str(EVAL_GUARD_FIXTURE, |tcx| {
+        crate::rewriter::rewrite_struct_param_fields_with_provenance(&Config::default(), tcx)
+    })
+    .unwrap();
+    assert!(
+        prov.iter().any(|p| p.stage == 1
+            && p.origin.is_none()
+            && p.derived
+                .as_ref()
+                .is_some_and(|d| d.kind == "local" && d.name == "__crat_g0")),
+        "{prov:?}"
+    );
+}
+
+#[test]
+fn test_eval_provenance_field_spec_exposed_rename() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("build".to_string());
+    let (_, _, _, prov) = ::utils::compilation::run_compiler_on_str(EVAL_RENAME_FIXTURE, |tcx| {
+        crate::rewriter::rewrite_struct_param_fields_with_provenance(&config, tcx)
+    })
+    .unwrap();
+    assert_eq!(
+        prov,
+        vec![ProvenanceRecord {
+            stage: 1,
+            rewrite: "field-spec",
+            derived: Some(key("fn", "build_field", "-", "-")),
+            origin: Some(key("fn", "build", "-", "-")),
+        }]
+    );
+}
+
+#[test]
+fn test_eval_provenance_gated_replay_only() {
+    let gated = run_gated_pointer_prepasses(&Config::default(), EVAL_GATED_FIXTURE);
+    let epoch: Vec<_> = gated
+        .provenance
+        .iter()
+        .filter(|p| p.rewrite == "epoch-split")
+        .collect();
+    assert!(!epoch.is_empty(), "{}", gated.source);
+    for p in &epoch {
+        assert_eq!(
+            gated.provenance.iter().filter(|q| q == p).count(),
+            1,
+            "{:?}",
+            gated.provenance
+        );
+    }
+}
+
+#[test]
+fn test_eval_provenance_disabled_gate_emits_nothing() {
+    for rewrite in ["epoch-split", "array-index"] {
+        let on = run_gated_pointer_prepasses(&Config::default(), EVAL_GATED_FIXTURE);
+        assert!(
+            on.provenance.iter().any(|p| p.rewrite == rewrite),
+            "{:?}",
+            on.provenance
+        );
+        let off = run_gated_pointer_prepasses(&disabled(&[rewrite]), EVAL_GATED_FIXTURE);
+        assert!(
+            off.provenance.iter().all(|p| p.rewrite != rewrite),
+            "{rewrite}: {:?}",
+            off.provenance
+        );
+    }
+}

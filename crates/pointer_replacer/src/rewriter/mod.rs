@@ -45,6 +45,7 @@ pub(crate) mod diagnostics;
 mod epoch_split;
 mod lifetimes;
 pub mod profitability;
+pub mod provenance;
 mod snapshot_rewriter;
 mod struct_array_field_pre;
 mod struct_param_field_spec;
@@ -155,6 +156,8 @@ pub struct GatedPrepassResult {
     pub trial_time: std::time::Duration,
     pub combined_trial_failed: bool,
     pub phases: Vec<GatedPrepassPhase>,
+    /// Evaluation sidecar records of the kept (replayed or fallback) runs only.
+    pub provenance: Vec<provenance::ProvenanceRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +315,21 @@ pub fn rewrite_struct_param_fields(
     config: &Config,
     tcx: TyCtxt<'_>,
 ) -> (String, bool, utils::field_spec::FieldSpecMap) {
+    let (s, changed, specs, _) = rewrite_struct_param_fields_with_provenance(config, tcx);
+    (s, changed, specs)
+}
+
+pub fn rewrite_struct_param_fields_with_provenance(
+    config: &Config,
+    tcx: TyCtxt<'_>,
+) -> (
+    String,
+    bool,
+    utils::field_spec::FieldSpecMap,
+    Vec<provenance::ProvenanceRecord>,
+) {
     if config.is_disabled("field-spec") {
-        return (String::new(), false, Default::default());
+        return (String::new(), false, Default::default(), Vec::new());
     }
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
@@ -345,12 +361,13 @@ pub fn rewrite_struct_param_fields(
         &config.c_exposed_fns,
     );
 
-    let (changed, field_specs) =
+    let (changed, field_specs, provenance) =
         struct_param_field_spec::apply_struct_param_field_spec(&mut krate, &plan, tcx, &ast_to_hir);
     (
         pprust::crate_to_string_for_macros(&krate),
         changed,
         field_specs,
+        provenance,
     )
 }
 
@@ -370,6 +387,7 @@ pub(crate) struct AliasRewriteResult {
     pub(crate) source: String,
     pub(crate) changed: bool,
     pub(crate) lineage: profitability::LineageCatalog,
+    pub(crate) provenance: Vec<provenance::ProvenanceRecord>,
 }
 
 pub(crate) fn rewrite_aliasing_with_lineage(
@@ -382,6 +400,7 @@ pub(crate) fn rewrite_aliasing_with_lineage(
             source: String::new(),
             changed: false,
             lineage: input_lineage.clone(),
+            provenance: Vec::new(),
         };
     }
     let started = std::time::Instant::now();
@@ -462,6 +481,7 @@ pub(crate) fn rewrite_aliasing_with_lineage(
         snapshot_rewriter::SnapshotIsolationResult {
             changed: false,
             generated: Vec::new(),
+            fresh: Vec::new(),
         }
     } else {
         let mut extents = analyses::read_extent::ReadExtentAnalysis::new(tcx);
@@ -517,10 +537,22 @@ pub(crate) fn rewrite_aliasing_with_lineage(
             );
         }
     }
+    let provenance = rewrite
+        .fresh
+        .iter()
+        .map(|(caller, name)| {
+            provenance::record(
+                provenance::SNAPSHOT,
+                Some(provenance::fresh_local_key(tcx, *caller, name)),
+                None,
+            )
+        })
+        .collect();
     AliasRewriteResult {
         source: pprust::crate_to_string_for_macros(&krate),
         changed: rewrite.changed,
         lineage,
+        provenance,
     }
 }
 
@@ -927,6 +959,17 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
         alias_replay_source.to_string()
     };
 
+    let mut provenance = Vec::new();
+    for (changed, records) in [
+        (epoch_replay.changed, epoch_replay.provenance),
+        (alias_replay.changed, alias_replay.provenance),
+        (array_replay.changed, array_replay.provenance),
+    ] {
+        if changed {
+            provenance.extend(records);
+        }
+    }
+
     let accepted_epoch_count = accepted_epochs.len();
     let accepted_array_count = accepted_arrays.len();
     GatedPrepassResult {
@@ -939,6 +982,7 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
         trial_time,
         combined_trial_failed: false,
         phases,
+        provenance,
     }
 }
 
@@ -1094,9 +1138,11 @@ fn gated_prepass_fallback(
     started: std::time::Instant,
 ) -> GatedPrepassResult {
     phases.push(GatedPrepassPhase::AliasingFallback);
-    let source = match run_gated_compiler(checkpoint_source, |tcx| rewrite_aliasing(config, tcx)) {
-        Some((source, true)) => source,
-        Some((_, false)) | None => checkpoint_source.to_string(),
+    let (source, provenance) = match run_gated_compiler(checkpoint_source, |tcx| {
+        rewrite_aliasing_with_lineage(config, tcx, &profitability::LineageCatalog::default())
+    }) {
+        Some(result) if result.changed => (result.source, result.provenance),
+        Some(_) | None => (checkpoint_source.to_string(), Vec::new()),
     };
     let trial_time = started.elapsed();
     if config.verbose {
@@ -1112,6 +1158,7 @@ fn gated_prepass_fallback(
         trial_time,
         combined_trial_failed: true,
         phases,
+        provenance,
     }
 }
 

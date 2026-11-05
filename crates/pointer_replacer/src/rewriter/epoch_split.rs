@@ -22,6 +22,7 @@ use super::{
         ArtifactFate, ArtifactFootprint, ArtifactId, ArtifactOwnership, CandidateId,
         LineageCatalog, SourceBindingKey,
     },
+    provenance::{self, ProvenanceRecord},
 };
 
 // splits a reused raw-pointer scratch local (`let mut x = null` reassigned to
@@ -42,6 +43,8 @@ pub(crate) struct PointerEpochSplitPlan {
     pub assignment_replacements: FxHashMap<HirId, EpochLetIntro>,
     // `let`-stmt HIR ids of dead scratch inits to delete.
     pub original_inits_to_remove: FxHashSet<HirId>,
+    // evaluation sidecar: one record per emitted epoch `let`.
+    pub provenance: Vec<ProvenanceRecord>,
 }
 
 #[derive(Debug)]
@@ -87,6 +90,7 @@ pub struct EpochSplitRewriteResult {
     #[allow(dead_code)]
     pub lineage: LineageCatalog,
     pub artifacts: Vec<ArtifactFootprint>,
+    pub provenance: Vec<ProvenanceRecord>,
 }
 
 impl PointerEpochSplitPlan {
@@ -95,6 +99,7 @@ impl PointerEpochSplitPlan {
             path_renames: FxHashMap::default(),
             assignment_replacements: FxHashMap::default(),
             original_inits_to_remove: FxHashSet::default(),
+            provenance: Vec::new(),
         }
     }
 }
@@ -670,6 +675,7 @@ fn finalize<'tcx>(
     trial: &mut EpochSplitTrialPlan,
 ) {
     let mut existing = existing_names(tcx, body);
+    let owner = tcx.hir_body_owner_def_id(body.id());
 
     // count base-change epochs per local. only split a local with >= 2 epochs
     // (genuine reuse across distinct bases). a single-base local is left untouched:
@@ -770,6 +776,11 @@ fn finalize<'tcx>(
         for (epoch, name) in candidate_epochs {
             let ordinal = epoch_ordinals[&epoch];
             let name = name.to_string();
+            plan.provenance.push(provenance::record(
+                provenance::EPOCH_SPLIT,
+                Some(provenance::fresh_local_key(tcx, owner, &name)),
+                Some(provenance::local_key(tcx, owner, local)),
+            ));
             trial.lineage.insert(
                 candidate.function,
                 name.clone(),
@@ -940,6 +951,7 @@ impl EpochSplitTrialPlan {
                 .extend(candidate_plan.assignment_replacements);
             plan.original_inits_to_remove
                 .extend(candidate_plan.original_inits_to_remove);
+            plan.provenance.extend(candidate_plan.provenance);
         }
 
         let candidates: Vec<_> = self
@@ -975,7 +987,8 @@ pub fn rewrite_epoch_split_with_allowlist(
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
     let trial = analyze_epoch_split_candidates(tcx);
-    let (plan, candidates, lineage) = trial.select(accepted);
+    let (mut plan, candidates, lineage) = trial.select(accepted);
+    let provenance = std::mem::take(&mut plan.provenance);
     let changed = !plan.path_renames.is_empty()
         || !plan.assignment_replacements.is_empty()
         || !plan.original_inits_to_remove.is_empty();
@@ -997,6 +1010,7 @@ pub fn rewrite_epoch_split_with_allowlist(
         candidates,
         lineage,
         artifacts,
+        provenance,
     }
 }
 

@@ -23,6 +23,7 @@ use utils::{
     ir::AstToHir,
 };
 
+use super::provenance::{self, ProvenanceRecord};
 use crate::analyses::struct_param_field_spec::{SiteEmission, SpecPlan, SpecTarget};
 
 // per-function rewrite instructions resolved during validation
@@ -54,11 +55,11 @@ pub(crate) fn apply_struct_param_field_spec(
     plan: &SpecPlan,
     tcx: TyCtxt<'_>,
     ast_to_hir: &AstToHir,
-) -> (bool, FieldSpecMap) {
+) -> (bool, FieldSpecMap, Vec<ProvenanceRecord>) {
     let field_tys = collect_field_tys(krate, plan, ast_to_hir);
     let fn_plans = resolve_and_validate(krate, plan, &field_tys, tcx, ast_to_hir);
     if fn_plans.is_empty() {
-        return (false, FieldSpecMap::new());
+        return (false, FieldSpecMap::new(), Vec::new());
     }
     let exposed_renames: FxHashMap<LocalDefId, Symbol> = fn_plans
         .iter()
@@ -76,9 +77,10 @@ pub(crate) fn apply_struct_param_field_spec(
         guard_counter: 0,
         changed: false,
         field_specs: FieldSpecMap::new(),
+        provenance: Vec::new(),
     };
     visitor.visit_crate(krate);
-    (visitor.changed, visitor.field_specs)
+    (visitor.changed, visitor.field_specs, visitor.provenance)
 }
 
 // recurses into `ItemKind::Mod` so callers see every item regardless of how
@@ -551,6 +553,8 @@ struct SpecTransformVisitor<'a, 'tcx> {
     // (original ident for name-exposure, export_name value otherwise);
     // consumed by a later pass to synthesize the ABI shim
     field_specs: FieldSpecMap,
+    // evaluation sidecar: hoisted guard lets and exposed-fn renames
+    provenance: Vec<ProvenanceRecord>,
 }
 
 // a hoisted null-checked guard for one guarded-emission call argument
@@ -638,6 +642,12 @@ impl MutVisitor for SpecTransformVisitor<'_, '_> {
         }
         if let Some((orig_item, new_name, did)) = exposed_snapshot {
             self.record_field_spec(&orig_item, new_name, did);
+            let path = self.tcx.def_path_str(did);
+            self.provenance.push(provenance::record(
+                provenance::FIELD_SPEC,
+                Some(provenance::fn_key(format!("{path}_field"))),
+                Some(provenance::fn_key(path)),
+            ));
         }
         items
     }
@@ -921,6 +931,15 @@ impl SpecTransformVisitor<'_, '_> {
                 self.guard_counter += 1;
                 let g = format!("__crat_g{n}");
                 let gf = format!("__crat_g{n}_field");
+                if let Some(caller) = self.current_fn_did {
+                    for name in [&g, &gf] {
+                        self.provenance.push(provenance::record(
+                            provenance::FIELD_SPEC,
+                            Some(provenance::fresh_local_key(self.tcx, caller, name)),
+                            None,
+                        ));
+                    }
+                }
                 let m = match target.mutbl {
                     Mutability::Mut => "mut",
                     Mutability::Not => "const",
