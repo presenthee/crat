@@ -108,10 +108,19 @@ pub struct Config {
     pub c_exposed_fns: FxHashSet<String>,
     #[serde(default)]
     pub verbose: bool,
+    /// Evaluation-only: rewrites to skip (`--pointer-disable`). Empty = master behavior.
+    #[serde(default)]
+    pub disabled: Vec<String>,
     #[cfg(test)]
     pub force_ownership_analysis_failure: bool,
     #[cfg(test)]
     pub force_gated_prepass_trial_failure: bool,
+}
+
+impl Config {
+    pub fn is_disabled(&self, rewrite: &str) -> bool {
+        self.disabled.iter().any(|d| d == rewrite)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -267,6 +276,9 @@ fn analyze<'tcx>(
 }
 
 pub fn rewrite_struct_arrays(config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
+    if config.is_disabled("struct-arrays") {
+        return (String::new(), false);
+    }
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -297,6 +309,9 @@ pub fn rewrite_struct_param_fields(
     config: &Config,
     tcx: TyCtxt<'_>,
 ) -> (String, bool, utils::field_spec::FieldSpecMap) {
+    if config.is_disabled("field-spec") {
+        return (String::new(), false, Default::default());
+    }
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
@@ -359,6 +374,13 @@ pub(crate) fn rewrite_aliasing_with_lineage(
     tcx: TyCtxt<'_>,
     input_lineage: &profitability::LineageCatalog,
 ) -> AliasRewriteResult {
+    if config.is_disabled("snapshot") {
+        return AliasRewriteResult {
+            source: String::new(),
+            changed: false,
+            lineage: input_lineage.clone(),
+        };
+    }
     let started = std::time::Instant::now();
     let progress = |step: &str| {
         if config.verbose {
@@ -782,16 +804,20 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
             (candidate.id.clone(), profitability::decide(measurement))
         })
         .collect();
-    let accepted_epochs: FxHashSet<_> = epoch_decisions
-        .iter()
-        .filter(|(_, decision)| {
-            matches!(
-                decision,
-                profitability::ProfitabilityDecision::Accept { .. }
-            )
-        })
-        .map(|(candidate, _)| candidate.clone())
-        .collect();
+    let accepted_epochs: FxHashSet<_> = if config.is_disabled("epoch-split") {
+        FxHashSet::default()
+    } else {
+        epoch_decisions
+            .iter()
+            .filter(|(_, decision)| {
+                matches!(
+                    decision,
+                    profitability::ProfitabilityDecision::Accept { .. }
+                )
+            })
+            .map(|(candidate, _)| candidate.clone())
+            .collect()
+    };
 
     // array groups are selected first, but any selected group whose complete
     // upstream lineage cannot be replayed is rejected before allowlists escape.
@@ -805,16 +831,20 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
             &accepted_epochs,
         );
     }
-    let accepted_arrays: FxHashSet<_> = array_decisions
-        .iter()
-        .filter(|(_, decision)| {
-            matches!(
-                decision,
-                profitability::ProfitabilityDecision::Accept { .. }
-            )
-        })
-        .map(|(candidate, _)| candidate.clone())
-        .collect();
+    let accepted_arrays: FxHashSet<_> = if config.is_disabled("array-index") {
+        FxHashSet::default()
+    } else {
+        array_decisions
+            .iter()
+            .filter(|(_, decision)| {
+                matches!(
+                    decision,
+                    profitability::ProfitabilityDecision::Accept { .. }
+                )
+            })
+            .map(|(candidate, _)| candidate.clone())
+            .collect()
+    };
 
     let mut decisions = Vec::with_capacity(array_decisions.len() + epoch_decisions.len());
     for candidate in &array_trial.candidates {

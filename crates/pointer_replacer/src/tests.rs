@@ -14854,3 +14854,145 @@ pub unsafe extern "C" fn store(mut value: *mut V, mut p: *mut u16) {
         &["is_null"],
     );
 }
+
+// ---- evaluation gates (--pointer-disable) ----
+
+fn disabled(values: &[&str]) -> Config {
+    Config {
+        disabled: values.iter().map(|v| v.to_string()).collect(),
+        ..Config::default()
+    }
+}
+
+const EVAL_GATED_FIXTURE: &str = r#"
+pub unsafe fn foo(mut p: *mut i32, mut r: *mut i32) -> i32 {
+    let mut q: *mut i32 = 0 as *mut i32;
+    q = p.offset(3);
+    *p = 1;
+    *q = 3;
+    let a: i32 = *q;
+    q = r.offset(1);
+    *r = 2;
+    *q = 5;
+    a
+}
+"#;
+
+const EVAL_SNAPSHOT_FIXTURE: &str = r#"
+pub unsafe fn callee(out: *mut i32, src: *const i32, len: i32) {
+    let _ = len;
+    *out = *src;
+}
+pub unsafe fn driver(len: i32) {
+    let mut a: [i32; 16] = [0; 16];
+    callee(a.as_mut_ptr(), a.as_ptr(), len);
+}
+"#;
+
+const EVAL_FIELD_SPEC_FIXTURE: &str = r#"
+use ::libc;
+#[repr(C)]
+pub struct st {
+    pub lookup: [u16; 4],
+    pub lit: [u32; 4],
+}
+pub unsafe extern "C" fn build(mut s: *mut st, mut tree: *mut u32) -> libc::c_int {
+    if !s.is_null() {
+        (*s).lookup[0] = 1 as u16;
+    }
+    *tree.offset(0) = 0 as u32;
+    return 0 as libc::c_int;
+}
+pub unsafe extern "C" fn fixed(mut s: *mut st) -> libc::c_int {
+    return build(s, ((*s).lit).as_mut_ptr());
+}
+"#;
+
+const EVAL_STRUCT_ARRAY_FIXTURE: &str = r#"
+#[repr(C)]
+pub struct Elem {
+    pub x: i32,
+}
+impl Copy for Elem {}
+impl Clone for Elem {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[repr(C)]
+pub struct Group {
+    pub a: Elem,
+    pub b: Elem,
+    pub c: Elem,
+    pub tag: i32,
+}
+
+pub unsafe fn foo() -> i32 {
+    let mut s: Group = Group {
+        a: Elem { x: 1 },
+        b: Elem { x: 2 },
+        c: Elem { x: 3 },
+        tag: 4,
+    };
+    let mut p: *mut Elem = &raw mut s.a;
+    let mut q: *mut Elem = p as *mut Elem;
+    (*q.offset(1)).x = 7;
+    s.b.x
+}
+"#;
+
+#[test]
+fn test_eval_gate_epoch_split() {
+    let (on, _) = run_gated_prepasses_then_pointer(EVAL_GATED_FIXTURE, &Config::default());
+    assert_eq!(on.accepted_epochs, 1, "{}", on.source);
+    let (off, _) =
+        run_gated_prepasses_then_pointer(EVAL_GATED_FIXTURE, &disabled(&["epoch-split"]));
+    assert_eq!(off.accepted_epochs, 0);
+    assert!(
+        !off.source.contains("q_0") && !off.source.contains("q_1"),
+        "{}",
+        off.source
+    );
+}
+
+#[test]
+fn test_eval_gate_array_index() {
+    let (on, _) = run_gated_prepasses_then_pointer(EVAL_GATED_FIXTURE, &Config::default());
+    assert_eq!(on.accepted_arrays, 2, "{}", on.source);
+    let (off, _) =
+        run_gated_prepasses_then_pointer(EVAL_GATED_FIXTURE, &disabled(&["array-index"]));
+    assert_eq!(off.accepted_arrays, 0);
+    assert!(!off.source.contains("_idx"), "{}", off.source);
+}
+
+#[test]
+fn test_eval_gate_snapshot() {
+    let (_, on) = rewrite_aliasing_with_config(EVAL_SNAPSHOT_FIXTURE, &Config::default());
+    assert!(on);
+    let (_, off) = rewrite_aliasing_with_config(EVAL_SNAPSHOT_FIXTURE, &disabled(&["snapshot"]));
+    assert!(!off);
+    let gated = run_gated_pointer_prepasses(&disabled(&["snapshot"]), EVAL_SNAPSHOT_FIXTURE);
+    assert!(!gated.source.contains("[i32; 1]);"), "{}", gated.source);
+}
+
+#[test]
+fn test_eval_gate_field_spec() {
+    let (_, on, specs_on) =
+        rewrite_struct_param_fields_full(EVAL_FIELD_SPEC_FIXTURE, &Config::default());
+    assert!(on);
+    let _ = specs_on;
+    let (_, off, specs) =
+        rewrite_struct_param_fields_full(EVAL_FIELD_SPEC_FIXTURE, &disabled(&["field-spec"]));
+    assert!(!off);
+    assert!(specs.is_empty());
+}
+
+#[test]
+fn test_eval_gate_struct_arrays() {
+    let (_, on) = rewrite_struct_arrays_with_config(EVAL_STRUCT_ARRAY_FIXTURE, &Config::default());
+    assert!(on);
+    let (_, off) =
+        rewrite_struct_arrays_with_config(EVAL_STRUCT_ARRAY_FIXTURE, &disabled(&["struct-arrays"]));
+    assert!(!off);
+}
