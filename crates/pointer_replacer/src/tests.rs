@@ -14996,3 +14996,40 @@ fn test_eval_gate_struct_arrays() {
         rewrite_struct_arrays_with_config(EVAL_STRUCT_ARRAY_FIXTURE, &disabled(&["struct-arrays"]));
     assert!(!off);
 }
+
+const EVAL_NEG_FIELD_FIXTURE: &str = r#"
+#[repr(C)]
+pub struct Holder {
+    pub p: *const i32,
+}
+
+pub unsafe fn touch(buf: [i32; 4]) -> i32 {
+    let h = Holder { p: buf.as_ptr().offset(3) };
+    *h.p.offset(-1)
+}
+"#;
+
+const EVAL_NEG_LOCAL_FIXTURE: &str = r#"
+pub unsafe fn back(mut a: *mut i32, n: i32) -> i32 {
+    let mut p: *mut i32 = a.offset(n as isize);
+    p = p.offset(-1);
+    *p
+}
+"#;
+
+#[test]
+fn test_eval_cursor_as_slice_field() {
+    let (on, _) = rewrite_with_config(EVAL_NEG_FIELD_FIXTURE, &Config::default());
+    assert!(on.contains("SliceCursor"), "{on}");
+    let (off, _) = rewrite_with_config(EVAL_NEG_FIELD_FIXTURE, &disabled(&["cursor-as-slice"]));
+    assert!(!off.contains("SliceCursor"), "{off}");
+    assert!(!off.contains("mod slice_cursor"), "{off}");
+}
+
+#[test]
+fn test_eval_cursor_as_slice_local() {
+    let (on, _) = rewrite_with_config(EVAL_NEG_LOCAL_FIXTURE, &Config::default());
+    assert!(on.contains("SliceCursor"), "{on}");
+    let (off, _) = rewrite_with_config(EVAL_NEG_LOCAL_FIXTURE, &disabled(&["cursor-as-slice"]));
+    assert!(!off.contains("SliceCursor"), "{off}");
+}

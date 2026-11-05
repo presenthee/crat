@@ -194,8 +194,11 @@ pub fn replace_local_borrows(config: &Config, tcx: TyCtxt<'_>) -> (String, Bytem
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
     utils::ast::remove_unnecessary_items_from_ast(&mut krate);
 
+    let options = PointerDecisionOptions {
+        assume_nonnegative_offsets: config.is_disabled("cursor-as-slice"),
+    };
     let (input, analysis_results, fn_ptr_groups, fn_ptr_rewrite) =
-        analyze(config, PointerDecisionOptions::default(), tcx, &progress);
+        analyze(config, options, tcx, &progress);
 
     progress("rewrite AST");
     let diagnostics = diagnostics::DecisionDiagnostics::from_env();
