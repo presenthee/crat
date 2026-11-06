@@ -208,6 +208,68 @@ pub fn transform(tcx: TyCtxt<'_>, config: &crate::Config, verbose: bool) -> Stri
         .assigns
         .retain(|_, assign| !hir_visitor.call_in_assigns.contains(&assign.hir_id));
 
+    // A complete write through a call argument sets the param's flag only where the call is
+    // rewritten, i.e. where the callee's matching param is transformed too. Keep only params
+    // whose such calls all are (calls to C-exposed functions are not); dropping one can drop
+    // its callers' params in turn, so iterate to a fixpoint. Keys of `call_writes` are kept.
+    let mut call_writes = FxHashMap::default();
+    for id in tcx.hir_free_items() {
+        let HirItemKind::Fn { ident, .. } = tcx.hir_item(id).kind else {
+            continue;
+        };
+        if config.c_exposed_fns.contains(ident.name.as_str()) {
+            continue;
+        }
+        let local_def_id = id.owner_id.def_id;
+        let name = tcx.def_path_str(local_def_id.to_def_id());
+        let fn_analysis_result = some_or!(analysis_result.get(&name), continue);
+        let mir_body = tcx
+            .mir_drops_elaborated_and_const_checked(local_def_id)
+            .borrow();
+        for p in &fn_analysis_result.output_params {
+            let rcfws = fn_analysis_result.rcfws.get(&p.index);
+            let callees = p
+                .complete_writes
+                .iter()
+                .filter_map(|cw| {
+                    let arg = cw.write_arg?;
+                    let bbd = &mir_body.basic_blocks[BasicBlock::from_usize(cw.block)];
+                    if cw.statement_index != bbd.statements.len()
+                        || config.simplify
+                            && rcfws.is_some_and(|r| r.contains(&(cw.block, cw.statement_index)))
+                    {
+                        return None;
+                    }
+                    let TerminatorKind::Call { func, .. } = &bbd.terminator().kind else {
+                        unreachable!()
+                    };
+                    let callee = func
+                        .const_fn_def()
+                        .and_then(|(def_id, _)| def_id.as_local());
+                    Some(callee.map(|callee| (callee, arg)))
+                })
+                .collect::<Vec<_>>();
+            call_writes.insert((local_def_id, p.index), callees);
+        }
+    }
+    loop {
+        let dropped: Vec<_> = call_writes
+            .iter()
+            .filter(|(_, callees)| {
+                callees
+                    .iter()
+                    .any(|c| !c.is_some_and(|c| call_writes.contains_key(&c)))
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for k in dropped {
+            call_writes.remove(&k);
+        }
+    }
+
     let mut funcs = FxHashMap::default();
     let mut write_args: FxHashMap<_, FxHashMap<_, _>> = FxHashMap::default();
     let mut counter = Counter::default();
@@ -278,6 +340,9 @@ pub fn transform(tcx: TyCtxt<'_>, config: &crate::Config, verbose: bool) -> Stri
                 complete_writes,
                 ..
             } = p;
+            if !call_writes.contains_key(&(local_def_id, *index)) {
+                continue;
+            }
             let param = &hir_body.params[*index];
             let param_index = ParamIdx::from_usize(*index);
             let mir_local = Local::from_usize(*index + 1);
@@ -327,6 +392,7 @@ pub fn transform(tcx: TyCtxt<'_>, config: &crate::Config, verbose: bool) -> Stri
                     if config.simplify && rcfws.contains(&loc) {
                         counter.removed_flag_sets += 1;
                     } else if let Some(arg) = write_arg {
+                        // mirrored by `call_writes` above
                         write_args
                             .entry((local_def_id, loc))
                             .or_default()
@@ -1355,5 +1421,45 @@ pub unsafe extern "C" fn read32(mut br: *mut u32, mut n: u32, mut val: *mut u32)
     #[test]
     fn test_direct_return_path_insensitive() {
         run_test(READ32, 1, &["val___s = true"]);
+    }
+
+    #[test]
+    fn test_write_through_exposed_callee() {
+        // `get` writes `val` only through a call to the C-exposed `read16`, which is not
+        // rewritten, and `get2` only through `get`: neither may become an output param.
+        let code = format!(
+            r#"{READ32}
+#[no_mangle]
+pub unsafe extern "C" fn get(mut br: *mut u32, mut val: *mut u32) -> i32 {{
+    return read16(br, 16 as u32, val);
+}}
+#[no_mangle]
+pub unsafe extern "C" fn get2(mut br: *mut u32, mut val: *mut u32) -> i32 {{
+    return get(br, val);
+}}
+"#
+        );
+        // The second run is a control: with nothing exposed, both params are transformed.
+        for (exposed, kept) in [(&["read16"][..], true), (&[], false)] {
+            let config = crate::Config {
+                max_loop_head_states: usize::MAX,
+                simplify: true,
+                c_exposed_fns: exposed.iter().map(|f| f.to_string()).collect(),
+                ..Default::default()
+            };
+            let s = utils::compilation::run_compiler_on_str(&code, |tcx| {
+                super::transform(tcx, &config, false)
+            })
+            .unwrap();
+            utils::compilation::run_compiler_on_str(&s, utils::type_check).expect(&s);
+            for f in ["get", "get2"] {
+                let sig = format!("fn {f}(mut br: *mut u32, mut val: *mut u32) -> i32");
+                assert_eq!(
+                    s.contains(&sig),
+                    kept,
+                    "`{sig}` kept should be {kept} in:\n{s}"
+                );
+            }
+        }
     }
 }
