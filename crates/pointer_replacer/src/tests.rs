@@ -9536,6 +9536,34 @@ pub unsafe fn count(pattern: *const i8) -> i32 {{
 }
 
 #[test]
+fn test_cursor_from_strrchr_keeps_argument_as_base() {
+    // `end` walks backward from `strrchr`'s result, so the cursor must start inside `s`.
+    run_test(
+        r#"
+extern "C" {
+    fn strrchr(s: *const i8, c: i32) -> *mut i8;
+}
+
+pub unsafe fn trailing_digits(s: *const i8) -> i32 {
+    let mut end: *const i8 = strrchr(s, 0);
+    if end == s {
+        return 0;
+    }
+    end = end.offset(-1);
+    let mut n = 0;
+    while end != s && *end >= b'0' as i8 && *end <= b'9' as i8 {
+        end = end.offset(-1);
+        n += 1;
+    }
+    n
+}
+"#,
+        &["SliceCursor::with_pos("],
+        &["from_raw_parts(_x"],
+    );
+}
+
+#[test]
 fn test_c_exposed_thin_struct_opt_ref_field_can_promote() {
     let mut config = Config::default();
     config.c_exposed_fns.insert("smallestValue".to_string());

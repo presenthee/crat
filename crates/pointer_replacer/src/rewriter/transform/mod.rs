@@ -7428,6 +7428,36 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             "crate::slice_cursor::SliceCursor"
         };
 
+        // `strrchr(s, c)` and friends point into `s`: keeping `s` as the base lets the
+        // cursor move backward from the result.
+        if !m
+            && !need_cast
+            && let ExprKind::Call(callee, args) = &utils::ast::unwrap_paren(e).kind
+            && let ExprKind::Path(_, path) = &callee.kind
+            && path.segments.last().is_some_and(|segment| {
+                crate::analyses::array_local_provenance::is_inlineable_call(
+                    segment.ident.name.as_str(),
+                )
+            })
+            && let Some(arg) = args.first()
+            && let ExprKind::MethodCall(call) = &utils::ast::unwrap_paren(arg).kind
+            && call.seg.ident.name.as_str() == "as_ptr"
+            && !utils::ast::has_side_effects(&call.receiver)
+        {
+            let base = pprust::expr_to_string(&call.receiver);
+            return utils::expr!(
+                "{{
+                    let _x = {};
+                    if _x.is_null() {{
+                        {cursor_ty}::empty()
+                    }} else {{
+                        {cursor_ty}::with_pos(&({base})[..], _x.offset_from(({base}).as_ptr()) as usize)
+                    }}
+                }}",
+                pprust::expr_to_string(e),
+            );
+        }
+
         if let Some(name) = method_call_name(e)
             && let name = name.as_str()
             && (name == "offset" || name == "as_mut_ptr" || name == "as_ptr")
