@@ -1591,6 +1591,23 @@ fn collect_c_exposed_abi_fields<'tcx>(
         }
     }
 
+    // Foreign functions read and write these structs with C's layout.
+    for owner in tcx.hir_crate(()).owners.iter() {
+        let Some(owner) = owner.as_owner() else {
+            continue;
+        };
+        let hir::OwnerNode::ForeignItem(item) = owner.node() else {
+            continue;
+        };
+        if !matches!(item.kind, hir::ForeignItemKind::Fn(..)) {
+            continue;
+        }
+        let sig = tcx.fn_sig(item.owner_id.def_id).skip_binder().skip_binder();
+        for ty in sig.inputs_and_output {
+            collect_local_abi_struct_fields_from_ty(tcx, ty, &mut frozen_fields);
+        }
+    }
+
     (frozen_fields, thin_fields, cursor_fields)
 }
 

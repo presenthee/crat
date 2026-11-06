@@ -9485,6 +9485,57 @@ pub unsafe extern "C" fn parse_number(item: *mut cJSON, input_buffer: *mut parse
 }
 
 #[test]
+fn test_abi_struct_passed_to_foreign_fn_stays_raw() {
+    // `glob` fills `gl_pathv`, so its layout must stay C's; with a local `glob` the
+    // same field is free to be rewritten.
+    for (decl, frozen) in [
+        (
+            "extern \"C\" {\n    fn glob(pattern: *const i8, pglob: *mut glob_t) -> i32;\n}",
+            true,
+        ),
+        (
+            "pub unsafe fn glob(_pattern: *const i8, pglob: *mut glob_t) -> i32 {\n    (*pglob).gl_pathc = 0;\n    0\n}",
+            false,
+        ),
+    ] {
+        let code = format!(
+            r#"
+#[repr(C)]
+pub struct glob_t {{
+    pub gl_pathc: usize,
+    pub gl_pathv: *mut *mut i8,
+}}
+
+{decl}
+
+pub unsafe fn count(pattern: *const i8) -> i32 {{
+    let mut result = glob_t {{
+        gl_pathc: 0,
+        gl_pathv: std::ptr::null_mut(),
+    }};
+    glob(pattern, &raw mut result);
+    let mut n = 0;
+    let mut i = 0;
+    while i < result.gl_pathc {{
+        if !(*result.gl_pathv.offset(i as isize)).is_null() {{
+            n += 1;
+        }}
+        i += 1;
+    }}
+    n
+}}
+"#
+        );
+        let raw = "pub gl_pathv: *mut *mut i8";
+        if frozen {
+            run_test(&code, &[raw], &[]);
+        } else {
+            run_test(&code, &[], &[raw]);
+        }
+    }
+}
+
+#[test]
 fn test_c_exposed_thin_struct_opt_ref_field_can_promote() {
     let mut config = Config::default();
     config.c_exposed_fns.insert("smallestValue".to_string());
@@ -14728,7 +14779,7 @@ pub unsafe fn eval(mut nodes: *mut N, pos: usize) {
 fn test_cursor_field_index_through_raw_struct_ptr_borrows_explicitly() {
     run_test(
         r#"
-#[repr(C)]
+// Not `repr(C)`: a C-ABI struct passed to a foreign function keeps its raw fields.
 pub struct State {
     pub words: *mut u32,
 }
