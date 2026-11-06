@@ -13205,11 +13205,10 @@ fn collect_local_allocator_wrappers(tcx: TyCtxt<'_>) -> FxHashMap<LocalDefId, Al
                         }
                     }
                     hir::ExprKind::Call(_, args) => {
-                        let is_local_callee = hir_called_local_fn(self.tcx, expr).is_some();
+                        // Any callee, local or foreign, may fill the buffer, so the call site
+                        // could no longer be replaced by a default-valued allocation.
                         for arg in args {
-                            if let Some(hir_id) = hir_unwrapped_local_id(arg)
-                                && is_local_callee
-                            {
+                            if let Some(hir_id) = hir_unwrapped_local_id(arg) {
                                 self.mark_disqualified(hir_id);
                             }
                         }
@@ -20662,7 +20661,7 @@ pub unsafe fn mixed(arg: *mut i32) -> i32 {
     }
 
     #[test]
-    fn wrapper_collector_recognizes_returning_local_after_mutation() {
+    fn wrapper_collector_rejects_local_written_by_foreign_call() {
         let code = r#"
 extern "C" {
     fn malloc(size: usize) -> *mut core::ffi::c_void;
@@ -20701,7 +20700,7 @@ pub unsafe fn create_msg(v: i32) -> *mut core::ffi::c_char {
                 .keys()
                 .map(|def_id| tcx.item_name(def_id.to_def_id()).as_str().to_owned())
                 .collect::<Vec<_>>();
-            assert!(wrappers.contains_key(&did), "{names:?}");
+            assert!(!wrappers.contains_key(&did), "{names:?}");
         })
         .unwrap();
     }

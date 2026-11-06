@@ -5845,8 +5845,9 @@ pub unsafe fn caller() {
     free_msg(msg as *mut core::ffi::c_void);
 }
 "#,
-        &["Box::leak(", "slice_from_raw_parts_mut", "Box::from_raw("],
-        &["malloc(64)", "free_msg(msg as *mut core::ffi::c_void);"],
+        // `snprintf` fills `msg`, so `create_msg` is no allocator wrapper and the call stays.
+        &["create_msg(7)"],
+        &["malloc(64)"],
     );
 }
 
