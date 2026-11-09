@@ -123,7 +123,7 @@ struct Args {
     #[arg(
         long,
         value_delimiter = ',',
-        value_parser = ["struct-arrays", "field-spec", "epoch-split", "snapshot", "array-index", "cursor-as-slice"],
+        value_parser = ["struct-arrays", "field-spec", "epoch-split", "snapshot", "array-index", "cursor-as-slice", "negative-offset-slice"],
         help = "Pointer-pass rewrites to disable (evaluation only; cursor-as-slice is unsound)"
     )]
     pointer_disable: Vec<String>,

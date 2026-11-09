@@ -96,6 +96,8 @@ pub struct DecisionMaker<'tcx> {
     promoted_shared_refs: DenseBitSet<Local>,
     /// Locals that need a SliceCursor because they are offset with potentially-negative values.
     needs_cursor: DenseBitSet<Local>,
+    /// Locals offset by a definitely negative value.
+    negative_offset_locals: DenseBitSet<Local>,
     non_null_locals: DenseBitSet<Local>,
 }
 
@@ -176,6 +178,10 @@ impl<'tcx> DecisionMaker<'tcx> {
         if let Some(signs) = fn_offset_signs {
             needs_cursor.union(signs);
         }
+        let mut negative_offset_locals = DenseBitSet::new_empty(mutable_pointers.len());
+        if let Some(locals) = analysis.offset_sign_result.negative_offset_locals.get(&did) {
+            negative_offset_locals.union(locals);
+        }
         let non_null_locals = analysis
             .nullity_result
             .non_null_locals
@@ -191,6 +197,7 @@ impl<'tcx> DecisionMaker<'tcx> {
             promoted_mut_refs,
             promoted_shared_refs,
             needs_cursor,
+            negative_offset_locals,
             non_null_locals,
         }
     }
@@ -218,6 +225,9 @@ impl<'tcx> DecisionMaker<'tcx> {
             ty.kind(),
             ty::TyKind::Adt(adt_def, _) if adt_def.did().is_local() && adt_def.is_struct()
         );
+        // a slice cannot move backward; without a cursor, keep the pointer raw
+        let negative_without_cursor =
+            self.negative_offset_locals.contains(local) && !self.needs_cursor.contains(local);
         let (mut decision, reason) =
             if ty.is_c_void(self.tcx) || utils::file::contains_file_ty(ty, self.tcx) {
                 (
@@ -232,6 +242,11 @@ impl<'tcx> DecisionMaker<'tcx> {
                 (
                     Some(PtrKind::Raw(self.mutable_pointers[local])),
                     DecisionReason::MutableAliasCluster,
+                )
+            } else if negative_without_cursor {
+                (
+                    Some(PtrKind::Raw(self.mutable_pointers[local])),
+                    DecisionReason::NegativeOffsetWithoutCursor,
                 )
             } else if self._owning_pointers[local] && self.array_pointers[local] {
                 if self._output_params.contains(local) {
@@ -1206,6 +1221,7 @@ mod tests {
             promoted_mut_refs,
             promoted_shared_refs,
             needs_cursor: needs_cursor_set,
+            negative_offset_locals: DenseBitSet::new_empty(len),
             non_null_locals,
         }
     }

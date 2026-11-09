@@ -52,6 +52,8 @@ pub(crate) struct CursorConstraints {
 pub struct OffsetSignResult {
     pub access_signs: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub field_access_signs: FxHashSet<StructFieldSlot>,
+    /// Locals offset by a definitely negative value.
+    pub negative_offset_locals: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub(crate) cursor_constraints: CursorConstraints,
 }
 
@@ -116,6 +118,15 @@ impl AbsValue {
     pub fn needs_cursor(&self) -> bool {
         match self {
             AbsValue::Neg | AbsValue::NonPos | AbsValue::Top => true,
+            AbsValue::ConstI(c) => *c < 0,
+            _ => false,
+        }
+    }
+
+    /// returns `true` when the value is definitely negative
+    pub fn is_negative(&self) -> bool {
+        match self {
+            AbsValue::Neg => true,
             AbsValue::ConstI(c) => *c < 0,
             _ => false,
         }
@@ -1142,6 +1153,7 @@ struct Collector<'mir, 'tcx, 'a> {
     field_tainted: &'a mut FxHashSet<CursorFieldNode>,
     local_seeds: &'a mut FxHashSet<CursorLocalNode>,
     field_seeds: &'a mut FxHashSet<CursorFieldNode>,
+    negative_seeds: &'a mut FxHashSet<CursorLocalNode>,
     addr_takens: &'a FxHashSet<Local>,
 }
 
@@ -1294,6 +1306,9 @@ impl<'mir, 'tcx, 'a> MVisitor<'tcx> for Collector<'mir, 'tcx, 'a> {
                         self.cursor.seek_before_primary_effect(location);
                         let state = self.cursor.get();
                         let offset_val = eval_operand(&offset_arg.node, &state.0, self.tcx);
+                        if offset_val.is_negative() && place.projection.is_empty() {
+                            self.negative_seeds.insert((self.def_id, place.local));
+                        }
                         if offset_val.needs_cursor() {
                             let local_node = (self.def_id, place.local);
                             self.tainted.insert(local_node);
@@ -1521,7 +1536,9 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
     let mut local_seeds = FxHashSet::default();
     let mut field_seeds = FxHashSet::default();
     let mut unmodeled_call_nodes = FxHashSet::default();
+    let mut negative_seeds = FxHashSet::default();
     let mut access_signs = FxHashMap::default();
+    let mut negative_offset_locals = FxHashMap::default();
 
     for &def_id in &rust_program.functions {
         let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
@@ -1577,6 +1594,7 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
             field_tainted: &mut field_tainted,
             local_seeds: &mut local_seeds,
             field_seeds: &mut field_seeds,
+            negative_seeds: &mut negative_seeds,
             addr_takens: &addr_takens,
         };
         collector.visit_body(&body);
@@ -1606,17 +1624,39 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
         .flat_map(|&scc_id| &sccs.scc_elems[scc_id])
         .collect::<FxHashSet<_>>();
 
+    // locals reachable from definitely negative offsets, propagated as above
+    let mut negative_worklist: VecDeque<graph::SccId> = negative_seeds
+        .iter()
+        .filter_map(|node| sccs.indices.get(node).copied())
+        .collect();
+    let mut negative_sccs: FxHashSet<graph::SccId> = FxHashSet::default();
+    while let Some(scc_id) = negative_worklist.pop_front() {
+        if !negative_sccs.insert(scc_id) {
+            continue;
+        }
+        negative_worklist.extend(sccs.successors(scc_id));
+    }
+    let negative_locals = negative_sccs
+        .iter()
+        .flat_map(|&scc_id| &sccs.scc_elems[scc_id])
+        .collect::<FxHashSet<_>>();
+
     // post-process results to map v
     for &def_id in &rust_program.functions {
         let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
         let mut access_sign: DenseBitSet<Local> = DenseBitSet::new_empty(body.local_decls.len());
+        let mut negative: DenseBitSet<Local> = DenseBitSet::new_empty(body.local_decls.len());
 
         for (local, _) in body.local_decls.iter_enumerated().skip(1) {
             if cursor_locals.contains(&(def_id, local)) {
                 access_sign.insert(local);
             }
+            if negative_locals.contains(&(def_id, local)) {
+                negative.insert(local);
+            }
         }
         access_signs.insert(def_id, access_sign);
+        negative_offset_locals.insert(def_id, negative);
     }
 
     let field_sccs = graph::sccs_copied::<_, false>(&legacy_field_edges);
@@ -1644,6 +1684,7 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
     OffsetSignResult {
         access_signs,
         field_access_signs,
+        negative_offset_locals,
         cursor_constraints: CursorConstraints {
             local_seeds,
             local_edges,
