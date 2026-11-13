@@ -96,7 +96,7 @@ pub struct DecisionMaker<'tcx> {
     promoted_shared_refs: DenseBitSet<Local>,
     /// Locals that need a SliceCursor because they are offset with potentially-negative values.
     needs_cursor: DenseBitSet<Local>,
-    /// Locals offset by a never-positive, possibly negative value.
+    /// Locals offset by a definitely negative value.
     negative_offset_locals: DenseBitSet<Local>,
     non_null_locals: DenseBitSet<Local>,
 }
