@@ -112,6 +112,9 @@ pub struct Config {
     /// Evaluation-only: rewrites to skip (`--pointer-disable`). Empty = master behavior.
     #[serde(default)]
     pub disabled: Vec<String>,
+    /// Evaluation-only: `fn::var` pointers to keep raw (`--pointer-force-raw`).
+    #[serde(default)]
+    pub force_raw: Vec<String>,
     #[cfg(test)]
     pub force_ownership_analysis_failure: bool,
     #[cfg(test)]
@@ -1320,7 +1323,16 @@ fn build_promotion_analysis<'tcx>(
     let fatness_result = analyses::type_qualifier::foster::fatness::fatness_analysis(&input);
     progress("analyze offset signs");
     let offset_sign_result = if options.assume_nonnegative_offsets {
-        OffsetSignResult::default()
+        let mut result = OffsetSignResult::default();
+        if !config.force_raw.is_empty() {
+            let forced = analyses::offset_sign::sign::offset_sign_analysis_with_force_raw(
+                &input,
+                &config.force_raw,
+            )
+            .forced_raw_locals;
+            result.forced_raw_locals = source_var_groups.postprocess_offset_signs(forced);
+        }
+        result
     } else {
         let mut result = analyses::offset_sign::sign::offset_sign_analysis(&input);
         result.access_signs = source_var_groups.postprocess_offset_signs(result.access_signs);

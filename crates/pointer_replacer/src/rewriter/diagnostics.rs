@@ -112,6 +112,7 @@ impl DecisionStage {
 pub enum DecisionReason {
     CVoidOrFilePointee,
     MutableAliasCluster,
+    ManualRaw,
     OwningArrayOutputParam,
     OwningArrayLocalStruct,
     OwningArrayBoxedSlice,
@@ -210,6 +211,7 @@ impl DecisionReason {
         match self {
             Self::CVoidOrFilePointee => "c_void_or_file_pointee",
             Self::MutableAliasCluster => "mutable_alias_cluster",
+            Self::ManualRaw => "manual_raw",
             Self::OwningArrayOutputParam => "owning_array_output_param",
             Self::OwningArrayLocalStruct => "owning_array_local_struct",
             Self::OwningArrayBoxedSlice => "owning_array_boxed_slice",

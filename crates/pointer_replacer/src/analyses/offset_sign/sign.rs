@@ -14,6 +14,7 @@ use rustc_index::{IndexVec, bit_set::DenseBitSet};
 use rustc_middle::{
     mir::{
         self, BasicBlock, Body, Local, Location, Operand, Place, Rvalue, StatementKind,
+        VarDebugInfoContents,
         SwitchTargetValue, TerminatorEdges, TerminatorKind, visit::Visitor as MVisitor,
     },
     ty::{self, ScalarInt, Ty, TyCtxt},
@@ -52,6 +53,8 @@ pub(crate) struct CursorConstraints {
 pub struct OffsetSignResult {
     pub access_signs: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub field_access_signs: FxHashSet<StructFieldSlot>,
+    /// Locals forced raw by `Config::force_raw`, propagated like cursor taint.
+    pub forced_raw_locals: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub(crate) cursor_constraints: CursorConstraints,
 }
 
@@ -1499,6 +1502,14 @@ fn collect_caller_summaries<'tcx>(
 
 /// main entry point for offset sign analysis
 pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult {
+    offset_sign_analysis_with_force_raw(rust_program, &[])
+}
+
+/// offset sign analysis that also propagates the `fn::var` entries of `force_raw`
+pub fn offset_sign_analysis_with_force_raw(
+    rust_program: &RustProgram<'_>,
+    force_raw: &[String],
+) -> OffsetSignResult {
     use rustc_mir_dataflow::Analysis as _;
 
     let tcx = rust_program.tcx;
@@ -1522,6 +1533,23 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
     let mut field_seeds = FxHashSet::default();
     let mut unmodeled_call_nodes = FxHashSet::default();
     let mut access_signs = FxHashMap::default();
+    let mut forced_raw_locals = FxHashMap::default();
+    let mut forced_seeds: FxHashSet<CursorLocalNode> = FxHashSet::default();
+
+    for &def_id in &rust_program.functions {
+        let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
+        let fn_name = tcx.item_name(def_id.to_def_id());
+        for info in &body.var_debug_info {
+            if let VarDebugInfoContents::Place(place) = &info.value
+                && let Some(local) = place.as_local()
+                && force_raw
+                    .iter()
+                    .any(|e| e.split_once("::") == Some((fn_name.as_str(), info.name.as_str())))
+            {
+                forced_seeds.insert((def_id, local));
+            }
+        }
+    }
 
     for &def_id in &rust_program.functions {
         let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
@@ -1606,17 +1634,39 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
         .flat_map(|&scc_id| &sccs.scc_elems[scc_id])
         .collect::<FxHashSet<_>>();
 
+    // locals reachable from forced-raw seeds, propagated as above
+    let mut forced_worklist: VecDeque<graph::SccId> = forced_seeds
+        .iter()
+        .filter_map(|node| sccs.indices.get(node).copied())
+        .collect();
+    let mut forced_sccs: FxHashSet<graph::SccId> = FxHashSet::default();
+    while let Some(scc_id) = forced_worklist.pop_front() {
+        if !forced_sccs.insert(scc_id) {
+            continue;
+        }
+        forced_worklist.extend(sccs.successors(scc_id));
+    }
+    let forced_locals = forced_sccs
+        .iter()
+        .flat_map(|&scc_id| &sccs.scc_elems[scc_id])
+        .collect::<FxHashSet<_>>();
+
     // post-process results to map v
     for &def_id in &rust_program.functions {
         let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
         let mut access_sign: DenseBitSet<Local> = DenseBitSet::new_empty(body.local_decls.len());
+        let mut forced: DenseBitSet<Local> = DenseBitSet::new_empty(body.local_decls.len());
 
         for (local, _) in body.local_decls.iter_enumerated().skip(1) {
             if cursor_locals.contains(&(def_id, local)) {
                 access_sign.insert(local);
             }
+            if forced_locals.contains(&(def_id, local)) {
+                forced.insert(local);
+            }
         }
         access_signs.insert(def_id, access_sign);
+        forced_raw_locals.insert(def_id, forced);
     }
 
     let field_sccs = graph::sccs_copied::<_, false>(&legacy_field_edges);
@@ -1644,6 +1694,7 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
     OffsetSignResult {
         access_signs,
         field_access_signs,
+        forced_raw_locals,
         cursor_constraints: CursorConstraints {
             local_seeds,
             local_edges,

@@ -15119,6 +15119,52 @@ fn test_eval_cursor_as_slice_local() {
     assert!(!off.contains("SliceCursor"), "{off}");
 }
 
+fn force_raw(disable: &[&str], entries: &[&str]) -> Config {
+    Config {
+        force_raw: entries.iter().map(|v| v.to_string()).collect(),
+        ..disabled(disable)
+    }
+}
+
+#[test]
+fn test_eval_force_raw_local() {
+    let (naive, _) = rewrite_with_config(EVAL_NEG_LOCAL_FIXTURE, &disabled(&["cursor-as-slice"]));
+    assert!(naive.contains("(-1) as usize"), "{naive}");
+    run_test_with_config(
+        EVAL_NEG_LOCAL_FIXTURE,
+        &force_raw(&["cursor-as-slice"], &["back::p", "nosuch::x"]),
+        &[".offset(-1"],
+        &["(-1) as usize", "SliceCursor"],
+    );
+}
+
+#[test]
+fn test_eval_force_raw_param() {
+    let code = r#"
+pub unsafe fn sum_rev(mut end: *const i32, n: i32) -> i32 {
+    let mut s: i32 = 0;
+    let mut i: i32 = 0;
+    while i < n {
+        end = end.offset(-1);
+        s += *end;
+        i += 1;
+    }
+    s
+}
+pub unsafe fn caller(buf: *const i32) -> i32 {
+    sum_rev(buf.offset(4), 4)
+}
+"#;
+    let (naive, _) = rewrite_with_config(code, &disabled(&["cursor-as-slice"]));
+    assert!(naive.contains("(-1) as usize"), "{naive}");
+    run_test_with_config(
+        code,
+        &force_raw(&["cursor-as-slice"], &["sum_rev::end"]),
+        &["end: *const i32", ".offset(-1"],
+        &["(-1) as usize", "SliceCursor"],
+    );
+}
+
 // ---- evaluation provenance sidecar ----
 use crate::rewriter::provenance::{DeclKey, ProvenanceRecord};
 

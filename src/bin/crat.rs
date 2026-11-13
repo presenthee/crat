@@ -127,6 +127,12 @@ struct Args {
         help = "Pointer-pass rewrites to disable (evaluation only; cursor-as-slice is unsound)"
     )]
     pointer_disable: Vec<String>,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        help = "Pointers to keep raw as `fn::var` (evaluation only)"
+    )]
+    pointer_force_raw: Vec<String>,
     #[arg(short, long, help = "Enable verbose output")]
     verbose: bool,
     #[arg(long, value_delimiter = ',', help = "Transformation passes to run")]
@@ -244,6 +250,7 @@ fn main() {
     config.inplace |= args.inplace;
     config.pointer.verbose |= args.pointer_verbose;
     config.pointer.disabled.extend(args.pointer_disable);
+    config.pointer.force_raw.extend(args.pointer_force_raw);
     config.passes.extend(args.pass);
     if args.analysis.is_some() {
         config.analysis = args.analysis;
