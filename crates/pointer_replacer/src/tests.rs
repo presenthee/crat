@@ -15156,6 +15156,25 @@ pub unsafe fn caller(buf: *const i32) -> i32 {
     );
 }
 
+#[test]
+fn test_eval_negative_offset_slice_nonpos() {
+    let code = r#"
+pub unsafe fn back(mut a: *mut i32, n: usize) -> i32 {
+    let mut p: *mut i32 = a.offset(n as isize);
+    p = p.offset(-(n as isize));
+    *p
+}
+"#;
+    let (naive, _) = rewrite_with_config(code, &disabled(&["cursor-as-slice"]));
+    assert!(naive.contains("(-(n as isize)) as usize.."), "{naive}");
+    run_test_with_config(
+        code,
+        &disabled(&["cursor-as-slice", "negative-offset-slice"]),
+        &[".offset(-"],
+        &["(-(n as isize)) as usize..", "SliceCursor"],
+    );
+}
+
 // ---- evaluation provenance sidecar ----
 use crate::rewriter::provenance::{DeclKey, ProvenanceRecord};
 

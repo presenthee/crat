@@ -52,7 +52,7 @@ pub(crate) struct CursorConstraints {
 pub struct OffsetSignResult {
     pub access_signs: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub field_access_signs: FxHashSet<StructFieldSlot>,
-    /// Locals offset by a definitely negative value.
+    /// Locals offset by a never-positive, possibly negative value.
     pub negative_offset_locals: FxHashMap<LocalDefId, DenseBitSet<Local>>,
     pub(crate) cursor_constraints: CursorConstraints,
 }
@@ -123,10 +123,10 @@ impl AbsValue {
         }
     }
 
-    /// returns `true` when the value is definitely negative
+    /// returns `true` when the value is never positive and may be negative
     pub fn is_negative(&self) -> bool {
         match self {
-            AbsValue::Neg => true,
+            AbsValue::Neg | AbsValue::NonPos => true,
             AbsValue::ConstI(c) => *c < 0,
             _ => false,
         }
@@ -1624,7 +1624,7 @@ pub fn offset_sign_analysis(rust_program: &RustProgram<'_>) -> OffsetSignResult 
         .flat_map(|&scc_id| &sccs.scc_elems[scc_id])
         .collect::<FxHashSet<_>>();
 
-    // locals reachable from definitely negative offsets, propagated as above
+    // locals reachable from never-positive negative offsets, propagated as above
     let mut negative_worklist: VecDeque<graph::SccId> = negative_seeds
         .iter()
         .filter_map(|node| sccs.indices.get(node).copied())
