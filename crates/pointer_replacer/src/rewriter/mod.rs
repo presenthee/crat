@@ -1320,13 +1320,7 @@ fn build_promotion_analysis<'tcx>(
     let fatness_result = analyses::type_qualifier::foster::fatness::fatness_analysis(&input);
     progress("analyze offset signs");
     let offset_sign_result = if options.assume_nonnegative_offsets {
-        let mut result = OffsetSignResult::default();
-        if config.is_disabled("negative-offset-slice") {
-            let negative =
-                analyses::offset_sign::sign::offset_sign_analysis(&input).negative_offset_locals;
-            result.negative_offset_locals = source_var_groups.postprocess_offset_signs(negative);
-        }
-        result
+        OffsetSignResult::default()
     } else {
         let mut result = analyses::offset_sign::sign::offset_sign_analysis(&input);
         result.access_signs = source_var_groups.postprocess_offset_signs(result.access_signs);

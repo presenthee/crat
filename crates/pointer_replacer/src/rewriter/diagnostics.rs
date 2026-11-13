@@ -112,7 +112,6 @@ impl DecisionStage {
 pub enum DecisionReason {
     CVoidOrFilePointee,
     MutableAliasCluster,
-    NegativeOffsetWithoutCursor,
     OwningArrayOutputParam,
     OwningArrayLocalStruct,
     OwningArrayBoxedSlice,
@@ -211,7 +210,6 @@ impl DecisionReason {
         match self {
             Self::CVoidOrFilePointee => "c_void_or_file_pointee",
             Self::MutableAliasCluster => "mutable_alias_cluster",
-            Self::NegativeOffsetWithoutCursor => "negative_offset_without_cursor",
             Self::OwningArrayOutputParam => "owning_array_output_param",
             Self::OwningArrayLocalStruct => "owning_array_local_struct",
             Self::OwningArrayBoxedSlice => "owning_array_boxed_slice",
