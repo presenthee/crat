@@ -9673,7 +9673,7 @@ pub unsafe extern "C" fn driver(records: *const Record) -> i32 {
 }
 
 #[test]
-fn test_c_exposed_wrapped_function_does_not_freeze_non_slice_struct_param() {
+fn test_c_exposed_wrapped_function_keeps_non_slice_struct_param_field_thin() {
     let mut config = Config::default();
     config
         .c_exposed_fns
@@ -9697,8 +9697,40 @@ pub unsafe extern "C" fn SPX_wots_gen_leafx1(dest: *mut u8, info: *mut Info, len
 }
 "#,
         &config,
-        &["pub struct Info<", "pub steps: &'"],
         &["pub steps: *const u32"],
+        &["pub struct Info<", "pub steps: &'"],
+    );
+}
+
+#[test]
+fn test_c_exposed_wrapped_function_non_slice_struct_param_opt_ref_field_can_promote() {
+    let mut config = Config::default();
+    config.c_exposed_fns.insert("fill_values".to_string());
+    run_test_with_config(
+        r#"
+#[repr(C)]
+pub struct ListNode {
+    pub value: i32,
+    pub next: *mut ListNode,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn fill_values(dest: *mut i32, mut head: *mut ListNode, len: usize) {
+    let mut i = 0usize;
+    while i < len && !head.is_null() {
+        *dest.offset(i as isize) = (*head).value;
+        head = (*head).next;
+        i += 1;
+    }
+}
+"#,
+        &config,
+        &[
+            "dest: &mut [i32]",
+            "pub struct ListNode<'a>",
+            "pub next: Option<&'a mut ListNode<'a>>",
+        ],
+        &["pub next: *mut ListNode"],
     );
 }
 

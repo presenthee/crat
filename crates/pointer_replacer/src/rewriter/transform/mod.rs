@@ -1576,7 +1576,7 @@ fn collect_c_exposed_abi_fields<'tcx>(
                 if let Some((inner_ty, _)) = unwrap_ptr_from_mir_ty(ty) {
                     collect_local_abi_struct_fields_from_ty(tcx, inner_ty, &mut frozen_fields);
                 }
-            } else if !direct_interface_fix {
+            } else {
                 collect_c_exposed_thin_input_fields_from_ty(
                     tcx,
                     ty,
