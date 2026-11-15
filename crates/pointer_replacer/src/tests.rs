@@ -9697,7 +9697,7 @@ pub unsafe extern "C" fn SPX_wots_gen_leafx1(dest: *mut u8, info: *mut Info, len
 }
 "#,
         &config,
-        &["pub steps: *const u32"],
+        &["pub steps: *const u32", "dest: &mut [u8]"],
         &["pub struct Info<", "pub steps: &'"],
     );
 }
