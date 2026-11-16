@@ -113,6 +113,7 @@ pub struct Config {
     #[serde(default)]
     pub disabled: Vec<String>,
     /// Evaluation-only: `fn::var` pointers to keep raw (`--pointer-force-raw`).
+    /// Has no effect unless `cursor-as-slice` is also in `disabled`.
     #[serde(default)]
     pub force_raw: Vec<String>,
     #[cfg(test)]

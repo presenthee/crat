@@ -39,15 +39,6 @@ pub fn record(
     }
 }
 
-pub fn param_key(tcx: TyCtxt<'_>, owner: LocalDefId, idx: usize, name: &str) -> DeclKey {
-    DeclKey {
-        kind: "param",
-        owner: tcx.def_path_str(owner),
-        name: name.to_owned(),
-        idx: idx.to_string(),
-    }
-}
-
 pub fn fresh_local_key(tcx: TyCtxt<'_>, owner: LocalDefId, name: &str) -> DeclKey {
     DeclKey {
         kind: "local",

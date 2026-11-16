@@ -130,7 +130,7 @@ struct Args {
     #[arg(
         long,
         value_delimiter = ',',
-        help = "Pointers to keep raw as `fn::var` (evaluation only)"
+        help = "Pointers to keep raw as `fn::var` (evaluation only; no effect unless cursor-as-slice is disabled)"
     )]
     pointer_force_raw: Vec<String>,
     #[arg(short, long, help = "Enable verbose output")]
