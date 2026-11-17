@@ -101,7 +101,7 @@ impl<'a, 'tcx> AccessOrderAnalysis<'a, 'tcx> {
                     .tcx
                     .mir_drops_elaborated_and_const_checked(def_id)
                     .borrow();
-                const MAX_BODY_LOCATIONS: usize = 1_000;
+                const MAX_BODY_LOCATIONS: usize = 50_000;
                 let body_locations = body
                     .basic_blocks
                     .iter()
