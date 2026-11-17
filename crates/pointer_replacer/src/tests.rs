@@ -14505,6 +14505,45 @@ pub unsafe fn driver(len: i32) {
     ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
 }
 
+fn snapshot_targets_for(code: &str, config: &Config) -> Vec<crate::rewriter::provenance::DeclKey> {
+    ::utils::compilation::run_compiler_on_str(code, |tcx| {
+        crate::rewriter::rewrite_aliasing_with_lineage(
+            config,
+            tcx,
+            &crate::rewriter::profitability::LineageCatalog::default(),
+        )
+        .targets
+    })
+    .unwrap()
+}
+
+const SNAPSHOT_TARGET_CODE: &str = r#"
+pub unsafe fn callee(out: *mut i32, src: *const i32, len: i32) {
+    let _ = len;
+    *out = *src;
+}
+pub unsafe fn driver(len: i32) {
+    let mut a: [i32; 16] = [0; 16];
+    callee(a.as_mut_ptr(), a.as_ptr(), len);
+}
+"#;
+
+#[test]
+fn test_snapshot_targets_name_aliased_callee_params() {
+    assert_eq!(
+        snapshot_targets_for(SNAPSHOT_TARGET_CODE, &Config::default()),
+        vec![
+            key("param", "callee", "out", "0"),
+            key("param", "callee", "src", "1")
+        ]
+    );
+}
+
+#[test]
+fn test_snapshot_targets_empty_when_disabled() {
+    assert!(snapshot_targets_for(SNAPSHOT_TARGET_CODE, &disabled(&["snapshot"])).is_empty());
+}
+
 #[test]
 fn snapshot_in_safe_fn_wraps_initializer_in_unsafe() {
     let code = r#"

@@ -164,3 +164,18 @@ pub fn struct_array_targets(
     }
     out
 }
+
+/// typed_counter's key of parameter `index` of `owner`; `None` past the declared params (variadic)
+pub fn param_key(tcx: TyCtxt<'_>, owner: LocalDefId, index: usize) -> Option<DeclKey> {
+    let param = tcx.hir_body_owned_by(owner).params.get(index)?;
+    let name = match param.pat.kind {
+        hir::PatKind::Binding(_, _, ident, _) => ident.to_string(),
+        _ => format!("_arg{index}"),
+    };
+    Some(DeclKey {
+        kind: "param",
+        owner: tcx.def_path_str(owner),
+        name,
+        idx: index.to_string(),
+    })
+}

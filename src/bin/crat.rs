@@ -650,6 +650,12 @@ fn main() {
                     serde_json::to_string_pretty(&records).unwrap(),
                 )
                 .unwrap();
+                // eval sidecar (decision-reason inspection); read by nothing in crat
+                std::fs::write(
+                    dir.join("snapshot_targets.json"),
+                    serde_json::to_string_pretty(&gated.snapshot_targets).unwrap(),
+                )
+                .unwrap();
                 std::fs::write(&file, gated.source).unwrap();
 
                 if config.verbose {

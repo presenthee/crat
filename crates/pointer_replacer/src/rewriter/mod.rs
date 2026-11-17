@@ -162,6 +162,8 @@ pub struct GatedPrepassResult {
     pub phases: Vec<GatedPrepassPhase>,
     /// Evaluation sidecar records of the kept (replayed or fallback) runs only.
     pub provenance: Vec<provenance::ProvenanceRecord>,
+    /// Evaluation sidecar: snapshot's detected callee params in the kept aliasing run.
+    pub snapshot_targets: Vec<provenance::DeclKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +399,7 @@ pub(crate) struct AliasRewriteResult {
     pub(crate) changed: bool,
     pub(crate) lineage: profitability::LineageCatalog,
     pub(crate) provenance: Vec<provenance::ProvenanceRecord>,
+    pub(crate) targets: Vec<provenance::DeclKey>,
 }
 
 pub(crate) fn rewrite_aliasing_with_lineage(
@@ -410,6 +413,7 @@ pub(crate) fn rewrite_aliasing_with_lineage(
             changed: false,
             lineage: input_lineage.clone(),
             provenance: Vec::new(),
+            targets: Vec::new(),
         };
     }
     let started = std::time::Instant::now();
@@ -482,6 +486,17 @@ pub(crate) fn rewrite_aliasing_with_lineage(
                 candidate.mut_params,
                 candidate.imm_params,
             );
+        }
+    }
+    // eval sidecar (decision-reason inspection): callee params of every detected candidate
+    let mut targets = Vec::new();
+    for candidate in &candidates {
+        for &index in candidate.mut_params.iter().chain(&candidate.imm_params) {
+            if let Some(key) = provenance::param_key(tcx, candidate.callee, index)
+                && !targets.contains(&key)
+            {
+                targets.push(key);
+            }
         }
     }
 
@@ -562,6 +577,7 @@ pub(crate) fn rewrite_aliasing_with_lineage(
         changed: rewrite.changed,
         lineage,
         provenance,
+        targets,
     }
 }
 
@@ -968,6 +984,7 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
         alias_replay_source.to_string()
     };
 
+    let snapshot_targets = alias_replay.targets;
     let mut provenance = Vec::new();
     for (changed, records) in [
         (epoch_replay.changed, epoch_replay.provenance),
@@ -992,6 +1009,7 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
         combined_trial_failed: false,
         phases,
         provenance,
+        snapshot_targets,
     }
 }
 
@@ -1147,12 +1165,14 @@ fn gated_prepass_fallback(
     started: std::time::Instant,
 ) -> GatedPrepassResult {
     phases.push(GatedPrepassPhase::AliasingFallback);
-    let (source, provenance) = match run_gated_compiler(checkpoint_source, |tcx| {
-        rewrite_aliasing_with_lineage(config, tcx, &profitability::LineageCatalog::default())
-    }) {
-        Some(result) if result.changed => (result.source, result.provenance),
-        Some(_) | None => (checkpoint_source.to_string(), Vec::new()),
-    };
+    let (source, provenance, snapshot_targets) =
+        match run_gated_compiler(checkpoint_source, |tcx| {
+            rewrite_aliasing_with_lineage(config, tcx, &profitability::LineageCatalog::default())
+        }) {
+            Some(result) if result.changed => (result.source, result.provenance, result.targets),
+            Some(result) => (checkpoint_source.to_string(), Vec::new(), result.targets),
+            None => (checkpoint_source.to_string(), Vec::new(), Vec::new()),
+        };
     let trial_time = started.elapsed();
     if config.verbose {
         println!("Pointer profitability: combined trial failed ({trial_time:?})");
@@ -1168,6 +1188,7 @@ fn gated_prepass_fallback(
         combined_trial_failed: true,
         phases,
         provenance,
+        snapshot_targets,
     }
 }
 
