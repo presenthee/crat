@@ -6,8 +6,10 @@ use rustc_middle::{
 };
 use rustc_span::{FileNameDisplayPreference, def_id::LocalDefId};
 
-use super::decision::PtrKind;
-use super::provenance::{self, DeclKey};
+use super::{
+    decision::PtrKind,
+    provenance::{self, DeclKey},
+};
 
 const ENV_VAR: &str = "CRAT_POINTER_DECISION_DIAGNOSTICS";
 
