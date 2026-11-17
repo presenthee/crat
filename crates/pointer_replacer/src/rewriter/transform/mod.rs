@@ -19215,6 +19215,71 @@ pub unsafe fn stash_bad(owner: *mut Bad) {
         .unwrap()
     }
 
+    fn unified_decision_keys_for_code(code: &str) -> std::collections::BTreeSet<String> {
+        ::utils::compilation::run_compiler_on_str(code, |tcx| {
+            let mut krate = utils::ast::expanded_ast(tcx);
+            let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
+            utils::ast::remove_unnecessary_items_from_ast(&mut krate);
+            let (input, analysis) = build_analysis(tcx, &Config::default());
+            let visitor = TransformVisitor::new(
+                &Config::default(),
+                &input,
+                &analysis,
+                ast_to_hir,
+                FnPtrGroups::default(),
+                FnPtrRewriteDecision::default(),
+                crate::rewriter::diagnostics::DecisionDiagnostics::for_test(
+                    crate::rewriter::diagnostics::DiagnosticsMode::Full,
+                ),
+            );
+            visitor
+                .diagnostics
+                .events()
+                .iter()
+                .map(|event| {
+                    crate::rewriter::diagnostics::format_key(
+                        &crate::rewriter::diagnostics::subject_key(tcx, event.subject),
+                    )
+                })
+                .collect()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn unified_decision_subjects_carry_typed_counter_keys() {
+        let keys = unified_decision_keys_for_code(
+            r#"
+pub struct S {
+    pub p: *mut i32,
+}
+
+pub unsafe fn f(a: *mut i32, b: *mut i32) -> *mut i32 {
+    let mut x: *mut i32 = a;
+    *x = 1;
+    let mut x: *mut i32 = b;
+    *x = 2;
+    x
+}
+
+pub unsafe fn g(s: *mut S) {
+    *(*s).p = 3;
+}
+"#,
+        );
+        for expected in [
+            "param|f|a|0",
+            "param|f|b|1",
+            "return|f|_0|-",
+            "local|f|x|0",
+            "local|f|x|1",
+            "param|g|s|0",
+            "field|S|p|-",
+        ] {
+            assert!(keys.contains(expected), "missing {expected} in {keys:?}");
+        }
+    }
+
     #[test]
     fn unified_decision_diagnostics_record_ownership_field_reasons() {
         let events = unified_decision_events_for_code(
