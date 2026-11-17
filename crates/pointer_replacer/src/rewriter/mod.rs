@@ -285,9 +285,12 @@ fn analyze<'tcx>(
     (input, analysis_results, fn_ptr_groups, fn_ptr_rewrite)
 }
 
-pub fn rewrite_struct_arrays(config: &Config, tcx: TyCtxt<'_>) -> (String, bool) {
+pub fn rewrite_struct_arrays(
+    config: &Config,
+    tcx: TyCtxt<'_>,
+) -> (String, bool, provenance::StructArrayTargetFile) {
     if config.is_disabled("struct-arrays") {
-        return (String::new(), false);
+        return (String::new(), false, Default::default());
     }
     let mut krate = utils::ast::expanded_ast(tcx);
     let ast_to_hir = utils::ast::make_ast_to_hir(&mut krate, tcx);
@@ -304,15 +307,17 @@ pub fn rewrite_struct_arrays(config: &Config, tcx: TyCtxt<'_>) -> (String, bool)
     let points_to = andersen::analyze(&andersen_config, &pre_points_to, &tss, tcx);
     let points_to = andersen::post_analyze(&andersen_config, pre_points_to, points_to, &tss, tcx);
 
-    let candidates = analyses::struct_array_field::find_candidates(&input, &points_to);
+    let (candidates, sites) = analyses::struct_array_field::find_candidates(&input, &points_to);
     let changed = struct_array_field_pre::apply_struct_array_transform(
         &mut krate,
         &candidates,
         tcx,
         &ast_to_hir,
     );
+    let mut targets = provenance::struct_array_targets(tcx, &sites);
+    targets.changed = changed;
 
-    (pprust::crate_to_string_for_macros(&krate), changed)
+    (pprust::crate_to_string_for_macros(&krate), changed, targets)
 }
 
 pub fn rewrite_struct_param_fields(

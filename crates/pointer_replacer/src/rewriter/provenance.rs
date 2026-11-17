@@ -1,8 +1,8 @@
 //! Evaluation sidecar: which output declaration each pointer-pass rewrite derived from which input declaration.
 //! Keys follow typed_counter's T1 (`kind`, `owner` = def_path_str, `name`, `idx`).
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_hir::{self as hir, HirId, intravisit};
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::{mir::Local, ty::TyCtxt};
 use rustc_span::{Symbol, def_id::LocalDefId};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -109,4 +109,58 @@ impl<'tcx> intravisit::Visitor<'tcx> for Ordinal {
         }
         intravisit::walk_pat(self, p);
     }
+}
+
+/// `struct_array_targets.json`: the user bindings whose offsets make struct-arrays merge a field group.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StructArrayTargetFile {
+    /// struct-arrays rewrote the AST (an affected program, spec §4.6)
+    pub changed: bool,
+    pub targets: Vec<DeclKey>,
+    pub unresolved: usize,
+}
+
+/// typed_counter's key of a user binding: `param` with its position for a parameter pattern, else `local_key`.
+pub fn binding_key(tcx: TyCtxt<'_>, owner: LocalDefId, binding: HirId) -> DeclKey {
+    let body = tcx.hir_body_owned_by(owner);
+    for (i, p) in body.params.iter().enumerate() {
+        if let hir::PatKind::Binding(_, id, ident, _) = p.pat.kind
+            && id == binding
+        {
+            return DeclKey {
+                kind: "param",
+                owner: tcx.def_path_str(owner),
+                name: ident.to_string(),
+                idx: i.to_string(),
+            };
+        }
+    }
+    local_key(tcx, owner, binding)
+}
+
+pub fn struct_array_targets(
+    tcx: TyCtxt<'_>,
+    sites: &[crate::analyses::struct_array_field::OffsetSite],
+) -> StructArrayTargetFile {
+    let mut out = StructArrayTargetFile::default();
+    let mut bindings: FxHashMap<LocalDefId, FxHashMap<Local, HirId>> = FxHashMap::default();
+    for site in sites {
+        let by_local = bindings.entry(site.fn_did).or_insert_with(|| {
+            utils::ir::map_thir_to_mir(site.fn_did, false, tcx)
+                .binding_to_local
+                .into_iter()
+                .map(|(hir_id, local)| (local, hir_id))
+                .collect()
+        });
+        match site.local.and_then(|local| by_local.get(&local)) {
+            Some(&hir_id) => {
+                let key = binding_key(tcx, site.fn_did, hir_id);
+                if !out.targets.contains(&key) {
+                    out.targets.push(key);
+                }
+            }
+            None => out.unresolved += 1,
+        }
+    }
+    out
 }

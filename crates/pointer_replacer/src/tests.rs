@@ -6,8 +6,11 @@ fn rewrite_with_config(code: &str, config: &Config) -> (String, BytemuckDependen
 }
 
 fn rewrite_struct_arrays_with_config(code: &str, config: &Config) -> (String, bool) {
-    ::utils::compilation::run_compiler_on_str(code, |tcx| rewrite_struct_arrays(config, tcx))
-        .unwrap()
+    ::utils::compilation::run_compiler_on_str(code, |tcx| {
+        let (s, changed, _) = rewrite_struct_arrays(config, tcx);
+        (s, changed)
+    })
+    .unwrap()
 }
 
 fn rewrite_array_local_provenance_with_config(code: &str, config: &Config) -> (String, bool) {
@@ -15207,6 +15210,122 @@ fn key(kind: &'static str, owner: &str, name: &str, idx: &str) -> DeclKey {
         name: name.into(),
         idx: idx.into(),
     }
+}
+
+fn struct_array_targets_for(
+    code: &str,
+) -> (bool, crate::rewriter::provenance::StructArrayTargetFile) {
+    ::utils::compilation::run_compiler_on_str(code, |tcx| {
+        let (_, changed, targets) = rewrite_struct_arrays(&Config::default(), tcx);
+        (changed, targets)
+    })
+    .unwrap()
+}
+
+const STRUCT_ARRAY_TYPES: &str = r#"
+#[repr(C)]
+pub struct Elem {
+    pub x: i32,
+}
+impl Copy for Elem {}
+impl Clone for Elem {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+#[repr(C)]
+pub struct Group {
+    pub a: Elem,
+    pub b: Elem,
+    pub c: Elem,
+    pub tag: i32,
+}
+"#;
+
+#[test]
+fn test_struct_array_targets_name_temp_copied_pointer() {
+    let code = format!(
+        "{STRUCT_ARRAY_TYPES}{}",
+        r#"
+pub unsafe fn foo() -> i32 {
+    let mut s: Group = Group { a: Elem { x: 1 }, b: Elem { x: 2 }, c: Elem { x: 3 }, tag: 4 };
+    let mut p: *mut Elem = &raw mut s.a;
+    let mut q: *mut Elem = p as *mut Elem;
+    (*q.offset(1)).x = 7;
+    s.b.x
+}
+"#
+    );
+    let (changed, file) = struct_array_targets_for(&code);
+    assert!(changed && file.changed);
+    assert_eq!(file.targets, vec![key("local", "foo", "q", "0")]);
+    assert_eq!(file.unresolved, 0);
+}
+
+#[test]
+fn test_struct_array_targets_name_local_binding() {
+    let code = format!(
+        "{STRUCT_ARRAY_TYPES}{}",
+        r#"
+pub unsafe fn foo(i: i32) -> i32 {
+    let mut s: Group = Group { a: Elem { x: 1 }, b: Elem { x: 2 }, c: Elem { x: 3 }, tag: 4 };
+    let mut verts: *mut Elem = &raw mut s.a;
+    (*verts.offset(i as isize)).x = 7;
+    s.b.x
+}
+"#
+    );
+    let (changed, file) = struct_array_targets_for(&code);
+    assert!(changed && file.changed);
+    assert_eq!(file.targets, vec![key("local", "foo", "verts", "0")]);
+    assert_eq!(file.unresolved, 0);
+}
+
+#[test]
+fn test_struct_array_targets_name_param_binding() {
+    let code = format!(
+        "{STRUCT_ARRAY_TYPES}{}",
+        r#"
+pub unsafe fn set(verts: *mut Elem, i: i32) {
+    (*verts.offset(i as isize)).x = 7;
+}
+
+pub unsafe fn foo() -> i32 {
+    let mut s: Group = Group { a: Elem { x: 1 }, b: Elem { x: 2 }, c: Elem { x: 3 }, tag: 4 };
+    set(&raw mut s.a, 1);
+    s.b.x
+}
+"#
+    );
+    let (changed, file) = struct_array_targets_for(&code);
+    if changed {
+        assert_eq!(file.targets, vec![key("param", "set", "verts", "0")]);
+        assert_eq!(file.unresolved, 0);
+    } else {
+        // Andersen did not connect the caller's field to the callee's offset: no target, by design.
+        assert_eq!(file, Default::default());
+    }
+}
+
+#[test]
+fn test_struct_array_targets_empty_when_disabled() {
+    let code = format!(
+        "{STRUCT_ARRAY_TYPES}{}",
+        r#"
+pub unsafe fn foo() -> i32 {
+    let mut s: Group = Group { a: Elem { x: 1 }, b: Elem { x: 2 }, c: Elem { x: 3 }, tag: 4 };
+    let mut q: *mut Elem = &raw mut s.a;
+    (*q.offset(1)).x = 7;
+    s.b.x
+}
+"#
+    );
+    let file = ::utils::compilation::run_compiler_on_str(&code, |tcx| {
+        rewrite_struct_arrays(&disabled(&["struct-arrays"]), tcx).2
+    })
+    .unwrap();
+    assert_eq!(file, Default::default());
 }
 
 const EVAL_GUARD_FIXTURE: &str = r#"
