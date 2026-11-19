@@ -2,7 +2,10 @@ use points_to::andersen::{self, LocEdges, LocNode};
 use rustc_abi::Size;
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustc_middle::{
-    mir::{BinOp, Body, Operand, Place, PlaceElem, Rvalue, StatementKind, TerminatorKind},
+    mir::{
+        BinOp, Body, Local, Location, Operand, Place, PlaceElem, Rvalue, StatementKind,
+        TerminatorKind,
+    },
     ty::{self, TyCtxt},
 };
 use rustc_span::{Symbol, def_id::LocalDefId};
@@ -35,10 +38,19 @@ impl FieldGroup {
 /// maps struct LocalDefId to the list of field groups to merge into arrays
 pub type StructRewriteCandidates = FxHashMap<LocalDefId, Vec<FieldGroup>>;
 
+/// one offset operand whose pointee range overlaps a rewritten field group (eval sidecar):
+/// `local` is the operand's local after anonymous copies, `None` for a projected operand
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OffsetSite {
+    pub fn_did: LocalDefId,
+    pub location: Location,
+    pub local: Option<Local>,
+}
+
 pub fn find_candidates(
     input: &RustProgram<'_>,
     points_to: &andersen::AnalysisResult,
-) -> StructRewriteCandidates {
+) -> (StructRewriteCandidates, Vec<OffsetSite>) {
     let tcx = input.tcx;
     let candidates = select_candidates(input);
     let mut field_to_group = FxHashMap::default();
@@ -78,17 +90,22 @@ pub fn find_candidates(
     }
 
     let mut rewrite_groups = FxHashSet::default();
+    let mut sites = Vec::new();
     for (group_key, ranges) in &field_ranges {
         let Some(&field_ty) = group_to_field_ty.get(group_key) else {
             continue;
         };
-        if ranges.iter().any(|field_range| {
-            offset_ranges.iter().any(|offset_range| {
-                ranges_overlap(*field_range, offset_range.range)
-                    && types_are_compatible(field_ty, offset_range.pointee_ty)
-            })
-        }) {
-            rewrite_groups.insert(*group_key);
+        for offset_range in &offset_ranges {
+            if ranges
+                .iter()
+                .any(|field_range| ranges_overlap(*field_range, offset_range.range))
+                && types_are_compatible(field_ty, offset_range.pointee_ty)
+            {
+                rewrite_groups.insert(*group_key);
+                if !sites.contains(&offset_range.site) {
+                    sites.push(offset_range.site);
+                }
+            }
         }
     }
 
@@ -103,7 +120,7 @@ pub fn find_candidates(
         }
     }
 
-    rewrite_targets
+    (rewrite_targets, sites)
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +133,7 @@ struct LocRange {
 struct OffsetRange<'tcx> {
     range: LocRange,
     pointee_ty: ty::Ty<'tcx>,
+    site: OffsetSite,
 }
 
 fn select_candidates(input: &RustProgram<'_>) -> StructRewriteCandidates {
@@ -290,14 +308,18 @@ fn collect_offset_ranges<'tcx>(
     points_to: &andersen::AnalysisResult,
     offset_ranges: &mut Vec<OffsetRange<'tcx>>,
 ) {
-    for block in body.basic_blocks.iter() {
-        for statement in &block.statements {
+    for (bb, block) in body.basic_blocks.iter_enumerated() {
+        for (statement_index, statement) in block.statements.iter().enumerate() {
             let StatementKind::Assign(box (_, Rvalue::BinaryOp(BinOp::Offset, box (ptr, _)))) =
                 &statement.kind
             else {
                 continue;
             };
-            collect_operand_pointees(tcx, fn_did, body, points_to, ptr, offset_ranges);
+            let location = Location {
+                block: bb,
+                statement_index,
+            };
+            collect_operand_pointees(tcx, fn_did, body, points_to, ptr, location, offset_ranges);
         }
 
         let TerminatorKind::Call { func, args, .. } = &block.terminator().kind else {
@@ -307,7 +329,19 @@ fn collect_offset_ranges<'tcx>(
             continue;
         }
         if let Some(arg) = args.first() {
-            collect_operand_pointees(tcx, fn_did, body, points_to, &arg.node, offset_ranges);
+            let location = Location {
+                block: bb,
+                statement_index: block.statements.len(),
+            };
+            collect_operand_pointees(
+                tcx,
+                fn_did,
+                body,
+                points_to,
+                &arg.node,
+                location,
+                offset_ranges,
+            );
         }
     }
 }
@@ -318,6 +352,7 @@ fn collect_operand_pointees<'tcx>(
     body: &Body<'tcx>,
     points_to: &andersen::AnalysisResult,
     operand: &Operand<'tcx>,
+    location: Location,
     out: &mut Vec<OffsetRange<'tcx>>,
 ) {
     let Some(place) = operand.place() else {
@@ -326,11 +361,19 @@ fn collect_operand_pointees<'tcx>(
     let Some(pointee_ty) = operand.ty(&body.local_decls, tcx).builtin_deref(true) else {
         return;
     };
+    let site = OffsetSite {
+        fn_did,
+        location,
+        local: place
+            .as_local()
+            .map(|local| crate::analyses::aliasing::skip_anonymous_copies(body, local)),
+    };
     for loc in alias_target_locs_with_tys(points_to, body, tcx, fn_did, place, 1) {
         if let Some(end) = points_to.ends.get(loc).copied() {
             out.push(OffsetRange {
                 range: LocRange { start: loc, end },
                 pointee_ty,
+                site,
             });
         }
     }

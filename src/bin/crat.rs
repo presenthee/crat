@@ -595,13 +595,19 @@ fn main() {
                 if config.verbose {
                     println!("Pointer: rewrite struct arrays");
                 }
-                let (s, changed) = run_compiler_on_path(&file, |tcx| {
+                let (s, changed, struct_array_targets) = run_compiler_on_path(&file, |tcx| {
                     pointer_replacer::rewrite_struct_arrays(&config.pointer, tcx)
                 })
                 .unwrap();
                 if changed {
                     std::fs::write(&file, s).unwrap();
                 }
+                // eval sidecar (decision-reason inspection); read by nothing in crat
+                std::fs::write(
+                    dir.join("struct_array_targets.json"),
+                    serde_json::to_string_pretty(&struct_array_targets).unwrap(),
+                )
+                .unwrap();
 
                 if config.verbose {
                     println!("Pointer: rewrite struct parameter fields");
@@ -642,6 +648,12 @@ fn main() {
                 std::fs::write(
                     dir.join("pointer_provenance.json"),
                     serde_json::to_string_pretty(&records).unwrap(),
+                )
+                .unwrap();
+                // eval sidecar (decision-reason inspection); read by nothing in crat
+                std::fs::write(
+                    dir.join("snapshot_targets.json"),
+                    serde_json::to_string_pretty(&gated.snapshot_targets).unwrap(),
                 )
                 .unwrap();
                 std::fs::write(&file, gated.source).unwrap();

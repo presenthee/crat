@@ -492,7 +492,7 @@ const MAX_ANONYMOUS_COPY_DEPTH: usize = 32;
 /// or otherwise not a transparent pass-through, so the walk stops and
 /// returns it as-is; the caller then rejects it, since a branch-merged or
 /// call-produced value is not a direct caller parameter.
-fn skip_anonymous_copies<'tcx>(body: &Body<'tcx>, mut local: Local) -> Local {
+pub(crate) fn skip_anonymous_copies<'tcx>(body: &Body<'tcx>, mut local: Local) -> Local {
     let has_debug_name = |local: Local| {
         body.var_debug_info.iter().any(|info| {
             matches!(&info.value, rustc_middle::mir::VarDebugInfoContents::Place(place)

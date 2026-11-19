@@ -6,7 +6,10 @@ use rustc_middle::{
 };
 use rustc_span::{FileNameDisplayPreference, def_id::LocalDefId};
 
-use super::decision::PtrKind;
+use super::{
+    decision::PtrKind,
+    provenance::{self, DeclKey},
+};
 
 const ENV_VAR: &str = "CRAT_POINTER_DECISION_DIAGNOSTICS";
 
@@ -400,9 +403,10 @@ impl DecisionDiagnostics {
                 continue;
             }
             eprintln!(
-                "[pointer-decision] {} final={}",
+                "[pointer-decision] {} final={} key={}",
                 self.subject_label(tcx, summary.subject),
                 format_decision(summary.final_kind),
+                format_key(&subject_key(tcx, summary.subject)),
             );
             for event in summary.events {
                 let mut line = format!(
@@ -577,6 +581,46 @@ impl DecisionDiagnostics {
     }
 }
 
+/// The subject's typed_counter T1 key (eval decision-reason inspection).
+pub(crate) fn subject_key(tcx: TyCtxt<'_>, subject: DecisionSubject) -> DeclKey {
+    match subject {
+        DecisionSubject::Param {
+            did, index, hir_id, ..
+        } => DeclKey {
+            kind: "param",
+            owner: tcx.def_path_str(did),
+            name: match tcx.hir_node(hir_id) {
+                Node::Pat(rustc_hir::Pat {
+                    kind: rustc_hir::PatKind::Binding(_, _, ident, _),
+                    ..
+                }) => ident.to_string(),
+                _ => format!("_arg{index}"),
+            },
+            idx: index.to_string(),
+        },
+        DecisionSubject::Return { did } => DeclKey {
+            kind: "return",
+            owner: tcx.def_path_str(did),
+            name: "_0".into(),
+            idx: "-".into(),
+        },
+        DecisionSubject::Local { did, hir_id, .. } => provenance::local_key(tcx, did, hir_id),
+        DecisionSubject::Field {
+            struct_did,
+            field_index,
+        } => DeclKey {
+            kind: "field",
+            owner: tcx.def_path_str(struct_did),
+            name: field_name(tcx, struct_did, field_index),
+            idx: "-".into(),
+        },
+    }
+}
+
+pub(crate) fn format_key(key: &DeclKey) -> String {
+    format!("{}|{}|{}|{}", key.kind, key.owner, key.name, key.idx)
+}
+
 struct DecisionSummary<'a> {
     subject: DecisionSubject,
     final_kind: Option<PtrKind>,
@@ -640,17 +684,22 @@ fn return_ty(tcx: TyCtxt<'_>, did: LocalDefId) -> String {
     format!("{}", tcx.fn_sig(did).skip_binder().skip_binder().output())
 }
 
-fn field_label(tcx: TyCtxt<'_>, struct_did: LocalDefId, field_index: usize) -> String {
-    let struct_name = tcx.def_path_str(struct_did);
-    let field_name = tcx
-        .adt_def(struct_did)
+fn field_name(tcx: TyCtxt<'_>, struct_did: LocalDefId, field_index: usize) -> String {
+    tcx.adt_def(struct_did)
         .non_enum_variant()
         .fields
         .iter()
         .nth(field_index)
         .map(|field| field.name.as_str().to_owned())
-        .unwrap_or_else(|| format!("#{field_index}"));
-    format!("{struct_name}.{field_name}")
+        .unwrap_or_else(|| format!("#{field_index}"))
+}
+
+fn field_label(tcx: TyCtxt<'_>, struct_did: LocalDefId, field_index: usize) -> String {
+    format!(
+        "{}.{}",
+        tcx.def_path_str(struct_did),
+        field_name(tcx, struct_did, field_index)
+    )
 }
 
 fn field_ty(tcx: TyCtxt<'_>, struct_did: LocalDefId, field_index: usize) -> String {
