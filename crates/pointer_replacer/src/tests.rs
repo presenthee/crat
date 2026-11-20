@@ -1,8 +1,10 @@
 use super::*;
 
 fn rewrite_with_config(code: &str, config: &Config) -> (String, BytemuckDependency) {
-    ::utils::compilation::run_compiler_on_str(code, |tcx| replace_local_borrows(config, tcx))
-        .unwrap()
+    let (s, bytemuck, _) =
+        ::utils::compilation::run_compiler_on_str(code, |tcx| replace_local_borrows(config, tcx))
+            .unwrap();
+    (s, bytemuck)
 }
 
 fn rewrite_struct_arrays_with_config(code: &str, config: &Config) -> (String, bool) {
@@ -2191,9 +2193,18 @@ pub unsafe fn caller(s: *mut State) {
 }
 
 #[test]
-fn test_rewriter_downgrades_local_struct_call_conflict_with_scalar_read() {
+fn test_rewriter_hoists_local_struct_call_scalar_read() {
     run_test(
-        r#"
+        ARG_HOIST_FIXTURE,
+        &[
+            "pub unsafe fn tree_print_helper(mut tree: &mut crate::Tree, root_id: i32)",
+            "let __crat_arg_1 = tree.root_id;",
+        ],
+        &["*mut crate::Tree"],
+    );
+}
+
+const ARG_HOIST_FIXTURE: &str = r#"
 #[repr(C)]
 pub struct Tree {
     root_id: i32,
@@ -2206,9 +2217,226 @@ pub unsafe fn tree_print_helper(tree: *mut Tree, root_id: i32) {
 pub unsafe fn caller(tree: *mut Tree) {
     tree_print_helper(tree, (*tree).root_id);
 }
-        "#,
+"#;
+
+#[test]
+fn test_rewriter_hoists_local_struct_value_call_scalar_read() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct State {
+    flags: u64,
+    n: i32,
+}
+
+pub unsafe fn get_size(state: *mut State, global: i32) -> i32 {
+    (*state).n += global;
+    (*state).n
+}
+
+pub unsafe fn caller() -> i32 {
+    let mut state: State = State { flags: 1, n: 0 };
+    get_size(&mut state, (1 as u64 & state.flags) as i32)
+}
+"#,
+        &[
+            "pub unsafe fn get_size(mut state: &mut crate::State, global: i32)",
+            "let __crat_arg_1 = (1 as u64 & state.flags) as i32;",
+        ],
+        &["*mut crate::State"],
+    );
+}
+
+#[test]
+fn test_rewriter_arg_hoist_disabled_downgrades_local_struct_call_scalar_read() {
+    run_test_with_config(
+        ARG_HOIST_FIXTURE,
+        &disabled(&["arg-hoist"]),
         &["pub unsafe fn tree_print_helper(mut tree: *mut crate::Tree, root_id: i32)"],
-        &["pub unsafe fn tree_print_helper(mut tree: &mut crate::Tree"],
+        &["pub unsafe fn tree_print_helper(mut tree: &mut crate::Tree", "__crat_arg_"],
+    );
+}
+
+/// The read precedes the mutable argument: no hoist is needed, so `arg-hoist` does not apply.
+const ARG_READ_FIRST_FIXTURE: &str = r#"
+#[repr(C)]
+pub struct Tree {
+    root_id: i32,
+}
+
+pub unsafe fn set_root(root_id: i32, tree: *mut Tree) {
+    (*tree).root_id = root_id;
+}
+
+pub unsafe fn caller(tree: *mut Tree) {
+    set_root((*tree).root_id, tree);
+}
+"#;
+
+/// Without `arg-hoist`, `set_root` keeps `tree` raw (`offset`), so the call needs no hoist.
+const ARG_RAW_CALLEE_FIXTURE: &str = r#"
+#[repr(C)]
+pub struct Tree {
+    root_id: i32,
+}
+
+pub unsafe fn set_root(tree: *mut Tree, root_id: i32) {
+    (*tree.offset(0)).root_id = root_id;
+}
+
+pub unsafe fn caller(tree: *mut Tree) {
+    set_root(tree, (*tree).root_id);
+}
+"#;
+
+#[test]
+fn test_rewriter_downgrades_local_struct_call_read_without_hoist() {
+    for config in [Config::default(), disabled(&["arg-hoist"])] {
+        run_test_with_config(
+            ARG_READ_FIRST_FIXTURE,
+            &config,
+            &["pub unsafe fn set_root(root_id: i32, mut tree: *mut crate::Tree)"],
+            &["__crat_arg_"],
+        );
+    }
+    // With `arg-hoist` on, `set_root`'s `tree` is a slice and the call is hoisted instead.
+    run_test_with_config(
+        ARG_RAW_CALLEE_FIXTURE,
+        &disabled(&["arg-hoist"]),
+        &[
+            "pub unsafe fn set_root(mut tree: *mut crate::Tree, root_id: i32)",
+            "pub unsafe fn caller(mut tree: *mut crate::Tree)",
+        ],
+        &["__crat_arg_"],
+    );
+}
+
+fn arg_hoist_targets_for(code: &str, config: &Config) -> Vec<DeclKey> {
+    ::utils::compilation::run_compiler_on_str(code, |tcx| replace_local_borrows(config, tcx).2)
+        .unwrap()
+}
+
+#[test]
+fn test_arg_hoist_targets_name_relaxed_bindings() {
+    assert_eq!(
+        arg_hoist_targets_for(ARG_HOIST_FIXTURE, &Config::default()),
+        vec![
+            key("param", "caller", "tree", "0"),
+            key("param", "tree_print_helper", "tree", "0"),
+        ]
+    );
+    assert!(arg_hoist_targets_for(ARG_HOIST_FIXTURE, &disabled(&["arg-hoist"])).is_empty());
+    assert!(arg_hoist_targets_for(ARG_READ_FIRST_FIXTURE, &Config::default()).is_empty());
+}
+
+#[test]
+fn test_rewriter_hoists_opt_local_struct_call_scalar_read() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Tree {
+    root_id: i32,
+    count: i32,
+}
+
+pub unsafe fn tree_print_helper(tree: *mut Tree, root_id: i32) {
+    if tree.is_null() { return; }
+    (*tree).root_id = root_id;
+}
+
+pub unsafe fn caller(tree: *mut Tree) {
+    if !tree.is_null() { (*tree).count = 1; }
+    tree_print_helper(tree, (*tree).root_id & 7);
+}
+        "#,
+        &[
+            "pub unsafe fn tree_print_helper(mut tree: Option<&mut crate::Tree>",
+            "pub unsafe fn caller(mut tree: Option<&mut crate::Tree>)",
+            "let __crat_arg_1 = (*(tree).as_deref().unwrap()).root_id & 7;",
+            "tree_print_helper((tree).as_deref_mut(), __crat_arg_1)",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn test_rewriter_hoists_local_struct_call_scalar_read_with_opt_ref_borrow() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Tree {
+    root_id: i32,
+    count: i32,
+}
+
+pub unsafe fn tree_print_helper(tree: *mut Tree, root_id: i32) {
+    (*tree).root_id = root_id;
+}
+
+pub unsafe fn caller(tree: *mut Tree) {
+    if !tree.is_null() { (*tree).count = 1; }
+    tree_print_helper(tree, (*tree).root_id & 7);
+}
+        "#,
+        &[
+            "pub unsafe fn tree_print_helper(mut tree: &mut crate::Tree, root_id: i32)",
+            "pub unsafe fn caller(mut tree: Option<&mut crate::Tree>)",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn test_rewriter_hoists_local_struct_call_conditional_read() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Buf {
+    depth: usize,
+    format: i32,
+}
+
+pub unsafe fn ensure(p: *mut Buf, needed: usize) -> usize {
+    (*p).depth = needed;
+    needed
+}
+
+pub unsafe fn caller(p: *mut Buf) -> usize {
+    ensure(p, if (*p).format != 0 { ((*p).depth).wrapping_add(1) } else { 2 })
+}
+        "#,
+        &[
+            "pub unsafe fn ensure(mut p: &mut crate::Buf",
+            "let __crat_arg_1 =",
+        ],
+        &["*mut crate::Buf"],
+    );
+}
+
+#[test]
+fn test_rewriter_keeps_local_struct_call_side_effect_arg_raw() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Tree {
+    root_id: i32,
+}
+
+pub unsafe fn bump(tree: *mut Tree) -> i32 {
+    (*tree).root_id += 1;
+    (*tree).root_id
+}
+
+pub unsafe fn tree_print_helper(tree: *mut Tree, root_id: i32, n: i32) {
+    (*tree).root_id = root_id + n;
+}
+
+pub unsafe fn caller(tree: *mut Tree, other: *mut Tree) {
+    tree_print_helper(tree, (*tree).root_id, bump(other));
+}
+        "#,
+        &["pub unsafe fn tree_print_helper(mut tree: *mut crate::Tree"],
+        &["__crat_arg_"],
     );
 }
 
@@ -2243,7 +2471,7 @@ pub unsafe fn caller() -> i32 {
 }
 
 #[test]
-fn test_rewriter_downgrades_repeated_local_struct_field_call_conflict() {
+fn test_rewriter_downgrades_repeated_local_struct_field_call_with_leading_scalar_read() {
     run_test(
         r#"
 #[repr(C)]
@@ -2264,7 +2492,7 @@ pub unsafe fn caller(state: *mut State) -> i32 {
 }
         "#,
         &["pub unsafe fn caller(mut state: *mut crate::State) -> i32"],
-        &["pub unsafe fn caller(mut state: &mut crate::State) -> i32"],
+        &["__crat_arg_"],
     );
 }
 

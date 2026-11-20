@@ -73,6 +73,10 @@ pub(crate) struct TransformVisitor<'a, 'tcx> {
     bytemuck_classifier: RefCell<BytemuckTypeClassifier<'tcx>>,
     pub slice_cursor: Cell<bool>,
     diagnostics: DecisionDiagnostics,
+    /// `arg-hoist` is enabled (`hoist_root_read_args`).
+    arg_hoist: bool,
+    /// eval sidecar `arg_hoist_targets.json` (`LocalStructDowngradeResult::arg_hoist_targets`)
+    arg_hoist_targets: FxHashSet<HirId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1171,6 +1175,25 @@ impl MutVisitor for TransformVisitor<'_, '_> {
                         }
                     }
                 }
+                let hoisted = if self.arg_hoist
+                    && let Some(sig_dec) = sig_dec
+                {
+                    root_read_args_to_hoist(self.tcx, typeck, hir_expr, sig_dec, &self.ptr_kinds)
+                } else {
+                    Vec::new()
+                };
+                if !hoisted.is_empty() {
+                    let mut lets = String::new();
+                    for idx in hoisted {
+                        let name = format!("__crat_arg_{idx}");
+                        lets.push_str(&format!(
+                            "let {name} = {};",
+                            pprust::expr_to_string(&args[idx])
+                        ));
+                        args[idx] = P(utils::expr!("{name}"));
+                    }
+                    *expr = utils::expr!("{{ {lets} {} }}", pprust::expr_to_string(expr));
+                }
                 hoist_opt_ref_borrow(expr);
             }
             ExprKind::MethodCall(box MethodCall { seg, receiver, .. })
@@ -1802,10 +1825,16 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             &mut ptr_kinds,
             &forced_raw_bindings,
         );
+        let arg_hoist = !config.is_disabled("arg-hoist");
+        let mut arg_hoist_targets = FxHashSet::default();
         loop {
             let mut changed = false;
-            let local_struct_downgrades =
-                downgrade_local_struct_bindings(rust_program.tcx, &mut sig_decs, &ptr_kinds);
+            let local_struct_downgrades = downgrade_local_struct_bindings(
+                rust_program.tcx,
+                &mut sig_decs,
+                &ptr_kinds,
+                arg_hoist,
+            );
             record_binding_events_excluding(
                 &mut diagnostics,
                 rust_program.tcx,
@@ -2096,6 +2125,7 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                 }
             }
             let old_len = forced_raw_bindings.len();
+            arg_hoist_targets.extend(local_struct_downgrades.arg_hoist_targets.iter().copied());
             local_struct_downgrades.extend_forced_raw_bindings(&mut forced_raw_bindings);
             forced_raw_bindings.extend(unsupported_box_input_bindings);
             forced_raw_bindings.extend(raw_call_result_bindings);
@@ -2252,6 +2282,8 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             bytemuck_classifier: RefCell::new(BytemuckTypeClassifier::new(rust_program.tcx)),
             slice_cursor: Cell::new(false),
             diagnostics,
+            arg_hoist,
+            arg_hoist_targets,
         };
         visitor.record_field_decisions();
         visitor
@@ -2262,6 +2294,20 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             self.bytemuck.get(),
             !self.bytemuck_derives.borrow().is_empty(),
         )
+    }
+
+    /// eval sidecar `arg_hoist_targets.json`: typed_counter keys of `arg_hoist_targets`, sorted.
+    pub(crate) fn arg_hoist_targets(&self) -> Vec<crate::rewriter::provenance::DeclKey> {
+        let mut keys: Vec<_> = self
+            .arg_hoist_targets
+            .iter()
+            .map(|&hir_id| {
+                crate::rewriter::provenance::binding_key(self.tcx, hir_id.owner.def_id, hir_id)
+            })
+            .collect();
+        keys.sort_by(|a, b| (a.kind, &a.owner, &a.name, &a.idx).cmp(&(b.kind, &b.owner, &b.name, &b.idx)));
+        keys.dedup();
+        keys
     }
 
     pub(crate) fn emit_diagnostics(&self) {
@@ -9801,6 +9847,8 @@ struct LocalStructDowngradeResult {
     field_mut_ptr: FxHashSet<HirId>,
     static_projection: FxHashSet<HirId>,
     foreign_mut_call: FxHashSet<HirId>,
+    /// eval sidecar: bindings that a call-conflict guard keeps only because `arg-hoist` hoists a read
+    arg_hoist_targets: FxHashSet<HirId>,
 }
 
 impl LocalStructDowngradeResult {
@@ -9851,6 +9899,7 @@ struct LocalStructCallFact {
     arg_whole_local_struct_roots: Vec<Option<HirId>>,
     arg_points_to_any: Vec<bool>,
     arg_points_to_mutable: Vec<bool>,
+    args_side_effect_free: bool,
 }
 
 struct LocalStructLetFact {
@@ -9882,17 +9931,30 @@ fn downgrade_local_struct_bindings<'tcx>(
     tcx: TyCtxt<'tcx>,
     sig_decs: &mut SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
+    arg_hoist: bool,
 ) -> LocalStructDowngradeResult {
     let facts = collect_local_struct_downgrade_facts(tcx);
     let mut result = LocalStructDowngradeResult::default();
 
-    let (changed, bindings) =
-        downgrade_conflicting_local_struct_call_inputs(tcx, &facts, sig_decs, ptr_kinds);
+    let (changed, bindings) = downgrade_conflicting_local_struct_call_inputs(
+        tcx,
+        &facts,
+        sig_decs,
+        ptr_kinds,
+        arg_hoist,
+        &mut result.arg_hoist_targets,
+    );
     result.changed |= changed;
     result.call_conflict = bindings;
 
-    let (changed, bindings) =
-        downgrade_conflicting_local_struct_call_bindings(tcx, &facts, sig_decs, ptr_kinds);
+    let (changed, bindings) = downgrade_conflicting_local_struct_call_bindings(
+        tcx,
+        &facts,
+        sig_decs,
+        ptr_kinds,
+        arg_hoist,
+        &mut result.arg_hoist_targets,
+    );
     result.changed |= changed;
     result.call_binding_conflict = bindings;
 
@@ -9924,6 +9986,60 @@ fn downgrade_local_struct_bindings<'tcx>(
     result
 }
 
+fn local_struct_call_fact<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typeck: &'tcx rustc_middle::ty::TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+) -> Option<LocalStructCallFact> {
+    let expr = hir_unwrap_casts(expr);
+    let hir::ExprKind::Call(_, args) = expr.kind else {
+        return None;
+    };
+    let arg_local_ids = args
+        .iter()
+        .map(|arg| {
+            hir_local_ids_in_expr(arg)
+                .into_iter()
+                .collect::<FxHashSet<_>>()
+        })
+        .collect();
+    let arg_non_field_local_ids = args
+        .iter()
+        .map(|arg| {
+            hir_local_ids_outside_top_level_field_projections(arg)
+                .into_iter()
+                .collect::<FxHashSet<_>>()
+        })
+        .collect();
+    let arg_field_projection_uses = args
+        .iter()
+        .map(|arg| hir_top_level_field_projection_uses_in_expr(arg))
+        .collect();
+    let arg_whole_local_struct_roots = args
+        .iter()
+        .map(|arg| hir_whole_ptr_root_for_local_struct_arg(tcx, typeck, arg))
+        .collect();
+    let arg_points_to_any = args
+        .iter()
+        .map(|arg| ty_points_to_any(tcx, typeck.expr_ty_adjusted(arg)))
+        .collect();
+    let arg_points_to_mutable = args
+        .iter()
+        .map(|arg| ty_points_to_mutable(tcx, typeck.expr_ty_adjusted(arg)))
+        .collect();
+
+    Some(LocalStructCallFact {
+        callee_did: hir_called_local_fn(tcx, expr),
+        arg_local_ids,
+        arg_non_field_local_ids,
+        arg_field_projection_uses,
+        arg_whole_local_struct_roots,
+        arg_points_to_any,
+        arg_points_to_mutable,
+        args_side_effect_free: args.iter().all(hir_expr_side_effect_free),
+    })
+}
+
 fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructDowngradeFacts {
     struct FactVisitor<'tcx> {
         tcx: TyCtxt<'tcx>,
@@ -9933,52 +10049,9 @@ fn collect_local_struct_downgrade_facts<'tcx>(tcx: TyCtxt<'tcx>) -> LocalStructD
 
     impl<'tcx> FactVisitor<'tcx> {
         fn visit_call_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            let expr = hir_unwrap_casts(expr);
-            let hir::ExprKind::Call(_, args) = expr.kind else {
-                return;
-            };
-            let arg_local_ids = args
-                .iter()
-                .map(|arg| {
-                    hir_local_ids_in_expr(arg)
-                        .into_iter()
-                        .collect::<FxHashSet<_>>()
-                })
-                .collect();
-            let arg_non_field_local_ids = args
-                .iter()
-                .map(|arg| {
-                    hir_local_ids_outside_top_level_field_projections(arg)
-                        .into_iter()
-                        .collect::<FxHashSet<_>>()
-                })
-                .collect();
-            let arg_field_projection_uses = args
-                .iter()
-                .map(|arg| hir_top_level_field_projection_uses_in_expr(arg))
-                .collect();
-            let arg_whole_local_struct_roots = args
-                .iter()
-                .map(|arg| hir_whole_ptr_root_for_local_struct_arg(self.tcx, self.typeck, arg))
-                .collect();
-            let arg_points_to_any = args
-                .iter()
-                .map(|arg| ty_points_to_any(self.tcx, self.typeck.expr_ty_adjusted(arg)))
-                .collect();
-            let arg_points_to_mutable = args
-                .iter()
-                .map(|arg| ty_points_to_mutable(self.tcx, self.typeck.expr_ty_adjusted(arg)))
-                .collect();
-
-            self.body.calls.push(LocalStructCallFact {
-                callee_did: hir_called_local_fn(self.tcx, expr),
-                arg_local_ids,
-                arg_non_field_local_ids,
-                arg_field_projection_uses,
-                arg_whole_local_struct_roots,
-                arg_points_to_any,
-                arg_points_to_mutable,
-            });
+            if let Some(call) = local_struct_call_fact(self.tcx, self.typeck, expr) {
+                self.body.calls.push(call);
+            }
         }
 
         fn visit_let_stmt(&mut self, let_stmt: &'tcx hir::LetStmt<'tcx>) {
@@ -10108,6 +10181,8 @@ fn downgrade_conflicting_local_struct_call_inputs<'tcx>(
     facts: &LocalStructDowngradeFacts,
     sig_decs: &mut SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
+    arg_hoist: bool,
+    arg_hoist_targets: &mut FxHashSet<HirId>,
 ) -> (bool, FxHashSet<HirId>) {
     let mut changed = false;
     let mut bindings = FxHashSet::default();
@@ -10142,26 +10217,34 @@ fn downgrade_conflicting_local_struct_call_inputs<'tcx>(
                     {
                         continue;
                     }
-                    if !call
-                        .arg_local_ids
-                        .iter()
-                        .enumerate()
-                        .any(|(other_idx, locals)| {
-                            other_idx != idx
-                                && locals.contains(&root)
-                                && (kind.is_mut()
-                                    || arg_may_mutably_borrow(
-                                        call.arg_points_to_mutable[other_idx],
-                                        sig_dec.input_decs.get(other_idx).copied().flatten(),
-                                    ))
-                        })
-                    {
-                        continue;
-                    }
+                    let conflicts = |relax: bool| {
+                        call.arg_local_ids
+                            .iter()
+                            .enumerate()
+                            .any(|(other_idx, locals)| {
+                                other_idx != idx
+                                    && locals.contains(&root)
+                                    && !(relax && arg_is_hoistable_root_read(call, other_idx, root))
+                                    && (kind.is_mut()
+                                        || arg_may_mutably_borrow(
+                                            call.arg_points_to_mutable[other_idx],
+                                            sig_dec.input_decs.get(other_idx).copied().flatten(),
+                                        ))
+                            })
+                    };
                     let Some(param_hir_id) = callee_input_param_binding(tcx, callee_did, idx)
                     else {
                         continue;
                     };
+                    if !conflicts(false) {
+                        continue;
+                    }
+                    let input_dec = |j: usize| sig_dec.input_decs.get(j).copied().flatten();
+                    if arg_hoist && !conflicts(true) && call_needs_root_read_hoist(call, root, input_dec)
+                    {
+                        arg_hoist_targets.insert(param_hir_id);
+                        continue;
+                    }
                     conflicting_inputs.push((idx, param_hir_id));
                 }
                 conflicting_inputs
@@ -10198,6 +10281,8 @@ fn downgrade_conflicting_local_struct_call_bindings<'tcx>(
     facts: &LocalStructDowngradeFacts,
     sig_decs: &mut SigDecisions,
     ptr_kinds: &FxHashMap<HirId, PtrKind>,
+    arg_hoist: bool,
+    arg_hoist_targets: &mut FxHashSet<HirId>,
 ) -> (bool, FxHashSet<HirId>) {
     let mut changed = false;
     let mut bindings = FxHashSet::default();
@@ -10223,27 +10308,41 @@ fn downgrade_conflicting_local_struct_call_bindings<'tcx>(
                         continue;
                     }
 
-                    let mut use_count = 0usize;
-                    let mut has_mutable_arg = false;
-                    for (idx, locals) in call.arg_local_ids.iter().enumerate() {
-                        if !locals.contains(&root) {
-                            continue;
+                    let conflicts = |relax: bool| {
+                        let mut use_count = 0usize;
+                        let mut has_mutable_arg = false;
+                        for (idx, locals) in call.arg_local_ids.iter().enumerate() {
+                            if !locals.contains(&root)
+                                || (relax && arg_is_hoistable_root_read(call, idx, root))
+                            {
+                                continue;
+                            }
+                            use_count += 1;
+                            let input_dec = callee_sig_dec.and_then(|sig_dec| {
+                                sig_dec.input_decs.get(idx).copied().flatten()
+                            });
+                            if arg_may_mutably_borrow(call.arg_points_to_mutable[idx], input_dec) {
+                                has_mutable_arg = true;
+                            }
                         }
-                        use_count += 1;
-                        let input_dec = callee_sig_dec
-                            .and_then(|sig_dec| sig_dec.input_decs.get(idx).copied().flatten());
-                        if arg_may_mutably_borrow(call.arg_points_to_mutable[idx], input_dec) {
-                            has_mutable_arg = true;
-                        }
+                        use_count > 1
+                            && has_mutable_arg
+                            && !call_uses_root_only_through_disjoint_field_args(
+                                call,
+                                root,
+                                callee_sig_dec,
+                            )
+                    };
+                    let input_dec = |j: usize| {
+                        callee_sig_dec.and_then(|sig_dec| sig_dec.input_decs.get(j).copied().flatten())
+                    };
+                    if !conflicts(false) {
+                        continue;
                     }
-                    if use_count > 1
-                        && has_mutable_arg
-                        && !call_uses_root_only_through_disjoint_field_args(
-                            call,
-                            root,
-                            callee_sig_dec,
-                        )
+                    if arg_hoist && !conflicts(true) && call_needs_root_read_hoist(call, root, input_dec)
                     {
+                        arg_hoist_targets.insert(root);
+                    } else {
                         conflicting_roots.push(root);
                     }
                 }
@@ -10628,6 +10727,107 @@ fn is_borrow_bridgeable_source_decision(kind: PtrKind) -> bool {
 
 fn arg_may_mutably_borrow(arg_points_to_mutable: bool, decision: Option<PtrKind>) -> bool {
     decision.is_some_and(is_mutable_borrow_like_decision) || arg_points_to_mutable
+}
+
+/// `arg-hoist`: argument `idx` reads fields of `*root` by value (`(*s).n & 7`) and no argument has a side
+/// effect, so the transform can evaluate it into a temporary before the call (`hoist_root_read_args`).
+fn arg_is_hoistable_root_read(call: &LocalStructCallFact, idx: usize, root: HirId) -> bool {
+    call.args_side_effect_free
+        && !call.arg_points_to_any[idx]
+        && call.arg_local_ids[idx].contains(&root)
+        && !call.arg_non_field_local_ids[idx].contains(&root)
+}
+
+/// `arg-hoist`: the arguments of call `expr` that read fields of a non-raw root by value after an
+/// earlier argument passes that root to a mutable borrow parameter (`f(s.as_deref_mut(), (*s).n & 7)`), in index order.
+/// The guards keep such roots borrow-like (`arg_is_hoistable_root_read`); evaluating these arguments
+/// into temporaries before the call ends the read before the borrow starts.
+fn root_read_args_to_hoist<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typeck: &'tcx rustc_middle::ty::TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+    sig_dec: &SigDecision,
+    ptr_kinds: &FxHashMap<HirId, PtrKind>,
+) -> Vec<usize> {
+    let Some(call) = local_struct_call_fact(tcx, typeck, expr) else {
+        return Vec::new();
+    };
+    let input_dec = |j: usize| sig_dec.input_decs.get(j).copied().flatten();
+    (0..call.arg_local_ids.len())
+        .filter(|&idx| {
+            call.arg_local_ids[idx].iter().any(|&root| {
+                // Not only borrow-like pointers: the callee-side guard also relaxes for a
+                // struct value root (`f(&mut state, state.flags)`), which has no `ptr_kinds` entry.
+                !matches!(ptr_kinds.get(&root), Some(PtrKind::Raw(_)))
+                    && root_read_arg_needs_hoist(&call, idx, root, input_dec)
+            })
+        })
+        .collect()
+}
+
+/// Argument `idx` is a hoistable read of `*root` that follows an argument passing `root` to a mutable
+/// borrow parameter (`input_dec`: the callee's input decisions), so the call compiles only after a hoist.
+fn root_read_arg_needs_hoist(
+    call: &LocalStructCallFact,
+    idx: usize,
+    root: HirId,
+    input_dec: impl std::ops::Fn(usize) -> Option<PtrKind>,
+) -> bool {
+    arg_is_hoistable_root_read(call, idx, root)
+        && (0..idx).any(|j| {
+            call.arg_local_ids[j].contains(&root)
+                && !arg_is_hoistable_root_read(call, j, root)
+                && input_dec(j).is_some_and(is_mutable_borrow_like_decision)
+        })
+}
+
+/// Some argument of `call` needs a hoist for `root` (`root_read_arg_needs_hoist`). The guards ignore
+/// hoistable reads only when this holds and `arg-hoist` is on, so a kept root always gets its hoist.
+fn call_needs_root_read_hoist(
+    call: &LocalStructCallFact,
+    root: HirId,
+    input_dec: impl std::ops::Fn(usize) -> Option<PtrKind> + Copy,
+) -> bool {
+    (0..call.arg_local_ids.len()).any(|idx| root_read_arg_needs_hoist(call, idx, root, input_dec))
+}
+
+/// The HIR counterpart of `utils::ast::has_side_effects`, for the C2Rust expressions `arg-hoist` reorders.
+fn hir_expr_side_effect_free(expr: &hir::Expr<'_>) -> bool {
+    match expr.kind {
+        hir::ExprKind::Lit(_) | hir::ExprKind::Path(_) => true,
+        hir::ExprKind::Field(e, _)
+        | hir::ExprKind::Unary(_, e)
+        | hir::ExprKind::Cast(e, _)
+        | hir::ExprKind::DropTemps(e)
+        | hir::ExprKind::AddrOf(_, _, e) => hir_expr_side_effect_free(e),
+        hir::ExprKind::Binary(_, l, r) | hir::ExprKind::Index(l, r, _) => {
+            hir_expr_side_effect_free(l) && hir_expr_side_effect_free(r)
+        }
+        hir::ExprKind::If(c, t, e) => {
+            hir_expr_side_effect_free(c)
+                && hir_expr_side_effect_free(t)
+                && e.is_none_or(hir_expr_side_effect_free)
+        }
+        hir::ExprKind::Block(block, None) => {
+            block.stmts.is_empty() && block.expr.is_none_or(hir_expr_side_effect_free)
+        }
+        hir::ExprKind::MethodCall(seg, receiver, args, _) => {
+            matches!(
+                seg.ident.name.as_str(),
+                "offset"
+                    | "unwrap"
+                    | "as_deref"
+                    | "as_deref_mut"
+                    | "as_ptr"
+                    | "as_mut_ptr"
+                    | "wrapping_add"
+                    | "wrapping_sub"
+                    | "wrapping_mul"
+            ) && hir_expr_side_effect_free(receiver)
+                && args.iter().all(hir_expr_side_effect_free)
+        }
+        _ => false,
+    }
 }
 
 fn call_other_root_uses_are_field_pointer_args(
@@ -20033,7 +20233,7 @@ pub unsafe fn assign(mut p: *mut core::ffi::c_void, q: *mut core::ffi::c_void) {
         })
         .unwrap();
         let tracked_bindings = tracked_binding_specs_from_sites(&result.tracked_sites);
-        let (rewritten, _) = ::utils::compilation::run_compiler_on_str(code, |tcx| {
+        let (rewritten, _, _) = ::utils::compilation::run_compiler_on_str(code, |tcx| {
             replace_local_borrows(&Config::default(), tcx)
         })
         .unwrap();
@@ -20149,7 +20349,7 @@ pub unsafe fn assign(mut p: *mut core::ffi::c_void, q: *mut core::ffi::c_void) {
         loop {
             let mut changed = false;
             let local_struct_downgrades =
-                downgrade_local_struct_bindings(tcx, &mut sig_decs, &ptr_kinds);
+                downgrade_local_struct_bindings(tcx, &mut sig_decs, &ptr_kinds, true);
             if local_struct_downgrades.changed {
                 changed = true;
             }
@@ -20894,6 +21094,8 @@ pub unsafe fn drive(mut ctx: *mut Ctx) {
                 &facts,
                 &mut sig_decs,
                 &ptr_kinds,
+                true,
+                &mut FxHashSet::default(),
             );
             assert!(!changed && !bindings.contains(&ctx_hir_id), "{bindings:?}");
             assert_eq!(
@@ -20930,6 +21132,8 @@ pub unsafe fn drive(mut ctx: *mut Ctx) {
                 &facts,
                 &mut sig_decs,
                 &ptr_kinds,
+                true,
+                &mut FxHashSet::default(),
             );
             assert!(changed && bindings.contains(&ctx_hir_id), "{bindings:?}");
             assert_eq!(

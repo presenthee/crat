@@ -191,7 +191,11 @@ impl BytemuckDependency {
     }
 }
 
-pub fn replace_local_borrows(config: &Config, tcx: TyCtxt<'_>) -> (String, BytemuckDependency) {
+/// Returns the rewritten source, its bytemuck dependency, and the eval sidecar `arg_hoist_targets.json`.
+pub fn replace_local_borrows(
+    config: &Config,
+    tcx: TyCtxt<'_>,
+) -> (String, BytemuckDependency, Vec<provenance::DeclKey>) {
     let started = std::time::Instant::now();
     let progress = |step: &str| {
         if config.verbose {
@@ -234,7 +238,7 @@ pub fn replace_local_borrows(config: &Config, tcx: TyCtxt<'_>) -> (String, Bytem
     visitor.emit_diagnostics();
     progress("done");
 
-    (code, visitor.bytemuck_dependency())
+    (code, visitor.bytemuck_dependency(), visitor.arg_hoist_targets())
 }
 
 pub fn initial_pointer_decisions(

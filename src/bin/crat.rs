@@ -123,7 +123,7 @@ struct Args {
     #[arg(
         long,
         value_delimiter = ',',
-        value_parser = ["struct-arrays", "field-spec", "epoch-split", "snapshot", "array-index", "cursor-as-slice"],
+        value_parser = ["struct-arrays", "field-spec", "epoch-split", "snapshot", "array-index", "arg-hoist", "cursor-as-slice"],
         help = "Pointer-pass rewrites to disable (evaluation only; cursor-as-slice is unsound)"
     )]
     pointer_disable: Vec<String>,
@@ -661,11 +661,17 @@ fn main() {
                 if config.verbose {
                     println!("Pointer: replace local borrows");
                 }
-                let (s, bytemuck) = run_compiler_on_path(&file, |tcx| {
+                let (s, bytemuck, arg_hoist_targets) = run_compiler_on_path(&file, |tcx| {
                     pointer_replacer::replace_local_borrows(&config.pointer, tcx)
                 })
                 .unwrap();
                 std::fs::write(&file, s).unwrap();
+                // eval sidecar (decision-reason inspection); read by nothing in crat
+                std::fs::write(
+                    dir.join("arg_hoist_targets.json"),
+                    serde_json::to_string_pretty(&arg_hoist_targets).unwrap(),
+                )
+                .unwrap();
                 if bytemuck.needs_derive() {
                     utils::bytemuck::ensure_bytemuck_with_derive(&dir);
                 } else if bytemuck.needs_runtime() && !utils::has_dependency(&dir, "bytemuck") {
