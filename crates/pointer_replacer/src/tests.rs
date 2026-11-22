@@ -2526,6 +2526,60 @@ pub unsafe fn caller(s: *mut State) {
 }
 
 #[test]
+fn test_rewriter_allows_disjoint_mutable_slice_and_shared_ref_local_struct_field_call_args() {
+    run_test(
+        r#"
+#[repr(C)]
+pub struct Inner {
+    k: [u8; 4],
+}
+
+#[repr(C)]
+pub struct Ctx {
+    s: [u8; 8],
+    inner: Inner,
+}
+
+pub unsafe fn absorb(s: *mut u8, m: *const u8, n: usize, inner: *const Inner) {
+    let mut i: usize = 0;
+    while i < n {
+        *s.offset(i as isize) ^= *m.offset(i as isize) ^ (*inner).k[0];
+        i += 1;
+    }
+}
+
+pub unsafe fn tr_absorb(ctx: *mut Ctx, x: u8) {
+    let le: [u8; 1] = [x];
+    absorb((*ctx).s.as_mut_ptr(), le.as_ptr(), 1, &mut (*ctx).inner);
+}
+
+pub unsafe fn tr_opt(ctx: *mut Ctx, x: u8) {
+    if ctx.is_null() {
+        return;
+    }
+    let le: [u8; 1] = [x];
+    absorb((*ctx).s.as_mut_ptr(), le.as_ptr(), 1, &mut (*ctx).inner);
+}
+
+pub unsafe fn run() {
+    let mut c: Ctx = Ctx { s: [0; 8], inner: Inner { k: [0; 4] } };
+    tr_absorb(&mut c, 3);
+    tr_opt(&mut c, 4);
+    tr_opt(0 as *mut Ctx, 4);
+}
+        "#,
+        &[
+            "pub unsafe fn tr_absorb(mut ctx: &mut crate::Ctx",
+            "pub unsafe fn tr_opt(mut ctx: Option<&mut crate::Ctx>",
+        ],
+        &[
+            "pub unsafe fn tr_absorb(mut ctx: *mut crate::Ctx",
+            "pub unsafe fn tr_opt(mut ctx: *mut crate::Ctx",
+        ],
+    );
+}
+
+#[test]
 fn test_rewriter_keeps_local_struct_callee_promoted_for_raw_field_pointer_bridge() {
     run_test(
         r#"

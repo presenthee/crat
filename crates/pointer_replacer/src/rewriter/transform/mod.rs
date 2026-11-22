@@ -10327,11 +10327,7 @@ fn downgrade_conflicting_local_struct_call_bindings<'tcx>(
                         }
                         use_count > 1
                             && has_mutable_arg
-                            && !call_uses_root_only_through_disjoint_field_args(
-                                call,
-                                root,
-                                callee_sig_dec,
-                            )
+                            && !call_uses_root_only_through_disjoint_field_args(call, root)
                     };
                     let input_dec = |j: usize| {
                         callee_sig_dec.and_then(|sig_dec| sig_dec.input_decs.get(j).copied().flatten())
@@ -10854,15 +10850,9 @@ fn call_other_root_uses_are_field_pointer_args(
     found
 }
 
-fn call_uses_root_only_through_disjoint_field_args(
-    call: &LocalStructCallFact,
-    root: HirId,
-    callee_sig_dec: Option<&SigDecision>,
-) -> bool {
+fn call_uses_root_only_through_disjoint_field_args(call: &LocalStructCallFact, root: HirId) -> bool {
     let mut fields = FxHashSet::default();
     let mut found = false;
-    let mut has_mutable_borrow_like_arg = false;
-    let mut has_shared_borrow_like_arg = false;
     for (idx, locals) in call.arg_local_ids.iter().enumerate() {
         if !locals.contains(&root) {
             continue;
@@ -10884,16 +10874,9 @@ fn call_uses_root_only_through_disjoint_field_args(
         if !arg_has_field {
             return false;
         }
-        let input_dec =
-            callee_sig_dec.and_then(|sig_dec| sig_dec.input_decs.get(idx).copied().flatten());
-        if input_dec.is_some_and(is_mutable_borrow_like_decision) {
-            has_mutable_borrow_like_arg = true;
-        } else if input_dec.is_some_and(is_borrow_like_decision) {
-            has_shared_borrow_like_arg = true;
-        }
         found = true;
     }
-    found && !(has_mutable_borrow_like_arg && has_shared_borrow_like_arg)
+    found
 }
 
 fn callee_input_param_binding(tcx: TyCtxt<'_>, did: LocalDefId, idx: usize) -> Option<HirId> {
@@ -21135,10 +21118,10 @@ pub unsafe fn drive(mut ctx: *mut Ctx) {
                 true,
                 &mut FxHashSet::default(),
             );
-            assert!(changed && bindings.contains(&ctx_hir_id), "{bindings:?}");
+            assert!(!changed && !bindings.contains(&ctx_hir_id), "{bindings:?}");
             assert_eq!(
                 sig_decs.data[&drive_did].input_decs[0],
-                Some(PtrKind::Raw(true))
+                Some(PtrKind::OptRef(true))
             );
         })
         .unwrap();
