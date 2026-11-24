@@ -727,6 +727,38 @@ pub fn run_gated_pointer_prepasses(config: &Config, checkpoint_source: &str) -> 
         alias_trial_source
     };
 
+    // evaluation only: keep the combined trial's output without profitability decisions
+    if config.is_disabled("profitability-gate") {
+        assert!(
+            !config.is_disabled("epoch-split") && !config.is_disabled("array-index"),
+            "profitability-gate cannot be disabled together with epoch-split or array-index"
+        );
+        let source = array_trial_source.to_string();
+        let mut provenance = Vec::new();
+        for (changed, records) in [
+            (epoch_trial.changed, epoch_trial.provenance),
+            (alias_trial.changed, alias_trial.provenance),
+            (array_trial.changed, array_trial.provenance),
+        ] {
+            if changed {
+                provenance.extend(records);
+            }
+        }
+        return GatedPrepassResult {
+            source,
+            accepted_epochs: epoch_trial.candidates.len(),
+            rejected_epochs: 0,
+            accepted_arrays: array_trial.candidates.len(),
+            rejected_arrays: 0,
+            decisions: Vec::new(),
+            trial_time: started.elapsed(),
+            combined_trial_failed: false,
+            phases,
+            provenance,
+            snapshot_targets: alias_trial.targets,
+        };
+    }
+
     phases.push(GatedPrepassPhase::DownstreamReport);
     let epoch_baseline_footprints = report_footprints(
         epoch_trial
