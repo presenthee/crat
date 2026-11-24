@@ -16,8 +16,12 @@
 //! read the same footprint on every arm. Calls that cannot return
 //! abnormally-but-observably (core wrapping arithmetic and pointer methods,
 //! the memcpy family, and abort-only allocation such as `vec::from_elem`) are
-//! exempt from the every-path requirement; any other reachable call counts as
-//! a possible exit that all reads must precede.
+//! exempt from the every-path requirement, as are calls to local functions
+//! that do not receive the pointer and themselves only return or abort (a
+//! bounds-check panic in a non-unwinding `extern "C"` function aborts); any
+//! other reachable call counts as a possible exit that all reads must precede.
+//! For the same reason, a runtime bounds check in the function itself is no
+//! exit when the function is non-unwinding `extern "C"`.
 //!
 //! Classified reads are direct loads at constant offsets (through `offset`
 //! call chains), memcpy/memmove/copy sources (with lengths const-evaluated
@@ -104,6 +108,10 @@ pub struct ReadExtentAnalysis<'tcx> {
     /// and remaining forwarding depth: a deeper budget can clear a function
     /// that a shallower one could not.
     identity_memo: FxHashMap<(LocalDefId, usize, usize), bool>,
+    /// Cached `returns_or_aborts` answers, and the functions whose answer is
+    /// being computed (a cycle answers false).
+    returns_memo: FxHashMap<LocalDefId, bool>,
+    returns_in_progress: FxHashSet<LocalDefId>,
 }
 
 impl<'tcx> ReadExtentAnalysis<'tcx> {
@@ -114,6 +122,8 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
             contexts_per_fn: FxHashMap::default(),
             in_progress: FxHashSet::default(),
             identity_memo: FxHashMap::default(),
+            returns_memo: FxHashMap::default(),
+            returns_in_progress: FxHashSet::default(),
         }
     }
 
@@ -135,7 +145,8 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
     }
 
     /// The extent plus whether the function always comes back: every way it
-    /// ends is a plain return (or a process abort in a curated call).
+    /// ends is a plain return (or a process abort in a curated call or a
+    /// `returns_or_aborts` callee).
     fn query(&mut self, def_id: LocalDefId, param: usize, ctx: &Ctx) -> (Extent, bool) {
         let key = (def_id, param, ctx.clone());
         if let Some(&cached) = self.memo.get(&key) {
@@ -252,6 +263,8 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
                         // Statically failing: every execution reaching here
                         // panics, so no footprint claim is possible.
                         Some(_) => return None,
+                        // May panic at runtime, but the panic aborts: no exit.
+                        None if panic_aborts(tcx, def_id) => {}
                         // May panic at runtime; reads must already have
                         // happened.
                         None => {
@@ -438,7 +451,8 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
         };
         // The function always comes back when its only remaining ways out
         // are plain returns; consumed in-loop calls were required to be
-        // total themselves, and curated calls return or abort the process.
+        // total themselves, and curated calls and `returns_or_aborts`
+        // callees return or abort the process.
         let total = exits.iter().all(|&e| {
             matches!(
                 body.basic_blocks[e].terminator().kind,
@@ -597,7 +611,7 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
                 return Some(CallReads {
                     reads,
                     mentions_allowed: has_loads,
-                    is_exit: true,
+                    is_exit: !self.returns_or_aborts(local_callee),
                 });
             }
             return None;
@@ -608,6 +622,72 @@ impl<'tcx> ReadExtentAnalysis<'tcx> {
             mentions_allowed: has_loads,
             is_exit: true,
         })
+    }
+
+    /// Whether a call to `def_id` always comes back or aborts the process, so
+    /// that it is no exit for the reads after it. Non-termination is ignored,
+    /// as in the walk itself. Every call must be curated or go to a local
+    /// function with the same property (recursion answers false). An `Assert`
+    /// is allowed only in a non-unwinding `extern "C"` function: its panic
+    /// cannot unwind out of the C ABI and aborts, the outcome curated calls
+    /// are already allowed.
+    fn returns_or_aborts(&mut self, def_id: LocalDefId) -> bool {
+        if let Some(&cached) = self.returns_memo.get(&def_id) {
+            return cached;
+        }
+        if !self.returns_in_progress.insert(def_id) {
+            return false;
+        }
+        let result = self.returns_or_aborts_uncached(def_id);
+        self.returns_in_progress.remove(&def_id);
+        self.returns_memo.insert(def_id, result);
+        result
+    }
+
+    fn returns_or_aborts_uncached(&mut self, def_id: LocalDefId) -> bool {
+        let tcx = self.tcx;
+        if tcx.generics_of(def_id.to_def_id()).count() > 0 {
+            return false;
+        }
+        let panic_aborts = panic_aborts(tcx, def_id);
+        let mut callees = vec![];
+        {
+            let body = tcx.mir_drops_elaborated_and_const_checked(def_id).borrow();
+            for data in body.basic_blocks.iter() {
+                if data.is_cleanup {
+                    continue;
+                }
+                match &data.terminator().kind {
+                    TerminatorKind::Goto { .. }
+                    | TerminatorKind::SwitchInt { .. }
+                    | TerminatorKind::Return
+                    | TerminatorKind::Unreachable
+                    | TerminatorKind::Drop { .. } => {}
+                    TerminatorKind::Assert { .. } if panic_aborts => {}
+                    TerminatorKind::Call { func, .. } => {
+                        let callee = func.constant().and_then(|c| match c.ty().kind() {
+                            ty::TyKind::FnDef(callee, _) => Some(*callee),
+                            _ => None,
+                        });
+                        let Some(callee) = callee else {
+                            return false;
+                        };
+                        let name = tcx.def_path_str(callee);
+                        if is_curated_nondiverging(tcx, callee, &name)
+                            || (panic_aborts && is_return_or_panic(tcx, callee, &name))
+                        {
+                            continue;
+                        }
+                        match callee.as_local() {
+                            Some(local) if !tcx.is_foreign_item(callee) => callees.push(local),
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        callees.into_iter().all(|c| self.returns_or_aborts(c))
     }
 }
 
@@ -1002,9 +1082,10 @@ fn match_one_indexed_loop<'tcx>(
     let tcx = eval.tcx;
     let body = eval.body;
 
-    // The header tests `i < B` and is the loop's only way out: the
+    // The test block tests `i < B` and is the loop's only way out: the
     // false edge leaves the loop, everything else stays inside.
-    let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[header].terminator().kind
+    let test = loop_test_block(eval, header, loop_blocks)?;
+    let TerminatorKind::SwitchInt { discr, targets } = &body.basic_blocks[test].terminator().kind
     else {
         return None;
     };
@@ -1061,6 +1142,11 @@ fn match_one_indexed_loop<'tcx>(
     }
     let mut zero_dominates_header = false;
     for init in outside {
+        // A definition that cannot reach the header (another loop's
+        // increment in a sibling branch) never feeds the first pass.
+        if !reaches(successors, def_site_block(init), header) {
+            continue;
+        }
         let DefSite::Stmt(ib, ii) = init else {
             return None;
         };
@@ -1093,7 +1179,7 @@ fn match_one_indexed_loop<'tcx>(
     // `offset` on the tracked pointer.
     let mut per_iteration: Vec<(BasicBlock, Local, u64)> = vec![];
     for &bb in loop_blocks {
-        if bb == header {
+        if bb == test {
             continue;
         }
         if early_exits.contains(&bb) {
@@ -1265,6 +1351,60 @@ fn match_one_indexed_loop<'tcx>(
         }
     }
     Some(one)
+}
+
+/// Whether `to` is reachable from `from` over `successors` (the
+/// context-pruned CFG).
+fn reaches(
+    successors: &FxHashMap<BasicBlock, Vec<BasicBlock>>,
+    from: BasicBlock,
+    to: BasicBlock,
+) -> bool {
+    let mut seen = FxHashSet::default();
+    let mut work = vec![from];
+    while let Some(bb) = work.pop() {
+        if bb == to {
+            return true;
+        }
+        if seen.insert(bb) {
+            work.extend(successors.get(&bb).into_iter().flatten().copied());
+        }
+    }
+    false
+}
+
+/// The block ending in the loop test: the header itself, or the end of a
+/// straight run of curated non-diverging calls starting at the header. A
+/// bound computed in the condition (`while i < n.wrapping_mul(16)`) puts
+/// that call in the header, ahead of the test.
+fn loop_test_block(
+    eval: &EvalCx<'_, '_>,
+    header: BasicBlock,
+    loop_blocks: &FxHashSet<BasicBlock>,
+) -> Option<BasicBlock> {
+    let tcx = eval.tcx;
+    let mut bb = header;
+    let mut seen = FxHashSet::default();
+    while seen.insert(bb) {
+        match &eval.body.basic_blocks[bb].terminator().kind {
+            TerminatorKind::SwitchInt { .. } => return Some(bb),
+            TerminatorKind::Call {
+                func,
+                target: Some(target),
+                ..
+            } if loop_blocks.contains(target) => {
+                let ty::TyKind::FnDef(callee, _) = func.constant()?.ty().kind() else {
+                    return None;
+                };
+                if !is_curated_nondiverging(tcx, *callee, &tcx.def_path_str(*callee)) {
+                    return None;
+                }
+                bb = *target;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The largest nonnegative value `ty` (a MIR integer type) can represent:
@@ -2672,6 +2812,7 @@ fn is_curated_nondiverging(tcx: TyCtxt<'_>, def_id: DefId, name: &str) -> bool {
                 | "into"
                 | "copy"
                 | "copy_nonoverlapping"
+                | "is_null"
         ),
         "alloc" => {
             (last == "from_elem" && name.contains("::vec::"))
@@ -2679,6 +2820,25 @@ fn is_curated_nondiverging(tcx: TyCtxt<'_>, def_id: DefId, name: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a panic in `def_id` aborts the process: it cannot unwind out of
+/// a non-unwinding `extern "C"` function. Such a panic ends the run like the
+/// aborts curated calls are allowed, so it is no exit.
+fn panic_aborts(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
+    let abi = tcx.fn_sig(def_id).instantiate_identity().skip_binder().abi;
+    matches!(abi, rustc_abi::ExternAbi::C { unwind: false })
+}
+
+/// Standard calls that return or panic and do nothing else, so they are no
+/// exit where a panic aborts (`panic_aborts`). The wrapping division family
+/// panics only on a zero divisor.
+fn is_return_or_panic(tcx: TyCtxt<'_>, def_id: DefId, name: &str) -> bool {
+    matches!(tcx.crate_name(def_id.krate).as_str(), "core" | "std")
+        && matches!(
+            name.rsplit("::").next(),
+            Some("wrapping_div" | "wrapping_rem")
+        )
 }
 
 /// The byte offset of an unprojected tracked-local operand.

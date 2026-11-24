@@ -255,11 +255,16 @@ fn mutual_recursion_is_unknown() {
 
 #[test]
 fn opaque_call_before_read_is_unknown() {
-    // The unknown local callee may diverge, so the read after it does not
-    // happen on every execution.
+    // The local callee reaches an unknown foreign function and may diverge,
+    // so the read after it does not happen on every execution.
     let code = format!(
         "{MEMCPY}
-        pub fn helper() {{}}
+        extern \"C\" {{
+            fn unknown();
+        }}
+        pub unsafe fn helper() {{
+            unknown();
+        }}
         pub unsafe fn callee(out: *mut u8, src: *const u8) {{
             helper();
             memcpy(out, src, 16);
@@ -267,6 +272,246 @@ fn opaque_call_before_read_is_unknown() {
         "
     );
     assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Unknown);
+}
+
+#[test]
+fn returning_local_call_before_read_is_exact() {
+    // The callee only loops, computes, and calls curated or returning local
+    // functions, so it comes back and the read after it always happens.
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn leaf(buf: *mut u8) {{
+            *buf = 1;
+        }}
+        pub unsafe fn helper(buf: *mut u8, n: u32) {{
+            let mut i: u32 = 0;
+            while i < n {{
+                leaf(buf.offset(i as isize));
+                i = i.wrapping_add(1);
+            }}
+            memcpy(buf, buf, 0);
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8) {{
+            let mut tmp: [u8; 4] = [0; 4];
+            helper(tmp.as_mut_ptr(), 4);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Const(16));
+}
+
+/// A runtime bounds check in an `extern "C"` callee panics into an abort (the
+/// panic cannot unwind out of the C ABI), the same outcome curated calls are
+/// allowed: the read after the call still happens on every execution that
+/// returns.
+#[test]
+fn extern_c_callee_with_bounds_check_before_read_is_exact() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe extern \"C\" fn helper(buf: *mut u8, i: usize) {{
+            let table: [u8; 4] = [1, 2, 3, 4];
+            *buf = table[i];
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, i: usize) {{
+            let mut tmp: u8 = 0;
+            helper(&mut tmp, i);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Const(16));
+}
+
+#[test]
+fn rust_abi_callee_with_bounds_check_before_read_is_unknown() {
+    // The same panic can unwind out of a Rust-ABI callee.
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn helper(buf: *mut u8, i: usize) {{
+            let table: [u8; 4] = [1, 2, 3, 4];
+            *buf = table[i];
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, i: usize) {{
+            let mut tmp: u8 = 0;
+            helper(&mut tmp, i);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Unknown);
+}
+
+#[test]
+fn recursive_callee_before_read_is_unknown() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn helper(n: u32) {{
+            if n > 0 {{
+                helper(n.wrapping_sub(1));
+            }}
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8) {{
+            helper(3);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Unknown);
+}
+
+/// Robust SPHINCS+ `SPX_thash`: a hash call before the read loop, and the
+/// loop bound computed in the loop condition.
+#[test]
+fn robust_thash_shape_is_exact_under_context() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe extern \"C\" fn mgf1(out: *mut u8, outlen: u32, seed: *const u8) {{
+            let mut state: [u8; 8] = [0; 8];
+            let mut i: u32 = 0;
+            while i < outlen {{
+                state[(i % 8) as usize] = *seed;
+                *out.offset(i as isize) = state[0];
+                i = i.wrapping_add(1);
+            }}
+        }}
+        pub unsafe extern \"C\" fn thash(out: *mut u8, in_0: *const u8, inblocks: u32, seed: *const u8) {{
+            let mut buf: [u8; 64] = [0; 64];
+            let mut bitmask: [u8; 64] = [0; 64];
+            mgf1(bitmask.as_mut_ptr(), inblocks.wrapping_mul(16), seed);
+            let mut i: u32 = 0;
+            while i < inblocks.wrapping_mul(16) {{
+                *buf.as_mut_ptr().offset(i as isize) =
+                    *in_0.offset(i as isize) ^ *bitmask.as_mut_ptr().offset(i as isize);
+                i = i.wrapping_add(1);
+            }}
+            memcpy(out, buf.as_mut_ptr(), 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "thash", 1, &[(2, 2)]), Extent::Const(32));
+}
+
+#[test]
+fn extern_c_callee_with_division_before_read_is_exact() {
+    // `wrapping_div` panics only on a zero divisor, and that panic aborts in
+    // a non-unwinding `extern "C"` callee.
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe extern \"C\" fn helper(buf: *mut u8, d: usize) {{
+            *buf = 16usize.wrapping_div(d) as u8;
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, d: usize) {{
+            let mut tmp: u8 = 0;
+            helper(&mut tmp, d);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Const(16));
+}
+
+#[test]
+fn rust_abi_callee_with_division_before_read_is_unknown() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn helper(buf: *mut u8, d: usize) {{
+            *buf = 16usize.wrapping_div(d) as u8;
+        }}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, d: usize) {{
+            let mut tmp: u8 = 0;
+            helper(&mut tmp, d);
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Unknown);
+}
+
+#[test]
+fn null_check_before_read_is_exact() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, p: *const u8) {{
+            let _null = p.is_null();
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Const(16));
+}
+
+#[test]
+fn extern_c_bounds_check_before_read_is_exact() {
+    // The function's own bounds-check panic aborts, as in a callee.
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe extern \"C\" fn callee(out: *mut u8, src: *const u8, i: usize) {{
+            let table: [u8; 4] = [1, 2, 3, 4];
+            *out = table[i];
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Const(16));
+}
+
+#[test]
+fn rust_abi_bounds_check_before_read_is_unknown() {
+    let code = format!(
+        "{MEMCPY}
+        pub unsafe fn callee(out: *mut u8, src: *const u8, i: usize) {{
+            let table: [u8; 4] = [1, 2, 3, 4];
+            *out = table[i];
+            memcpy(out, src, 16);
+        }}
+        "
+    );
+    assert_eq!(run_extent(&code, "callee", 1, &[]), Extent::Unknown);
+}
+
+#[test]
+fn indexed_loops_sharing_a_counter_in_two_branches_are_exact() {
+    // Each loop's increment is outside the other loop but cannot reach its
+    // header.
+    let code = r#"
+        pub unsafe fn callee(out: *mut u8, src: *const u8, n: u32) {
+            let mut i: u32 = 0;
+            if n == 1 {
+                i = 0;
+                while i < 16 {
+                    *out.offset(i as isize) = *src.offset(i as isize);
+                    i = i.wrapping_add(1);
+                }
+            } else {
+                i = 0;
+                while i < 16 {
+                    *out.offset(i as isize) = *src.offset(i as isize) ^ 1;
+                    i = i.wrapping_add(1);
+                }
+            }
+        }
+        "#;
+    assert_eq!(run_extent(code, "callee", 1, &[(2, 1)]), Extent::Const(16));
+    assert_eq!(run_extent(code, "callee", 1, &[]), Extent::Const(16));
+}
+
+#[test]
+fn counter_bumped_before_loop_is_unknown() {
+    // The bump reaches the header, so the loop may start at 1.
+    let code = r#"
+        pub unsafe fn callee(out: *mut u8, src: *const u8, n: u32) {
+            let mut i: u32 = 0;
+            if n > 0 {
+                i = i.wrapping_add(1);
+            }
+            while i < 16 {
+                *out.offset(i as isize) = *src.offset(i as isize);
+                i = i.wrapping_add(1);
+            }
+        }
+        "#;
+    assert_eq!(run_extent(code, "callee", 1, &[]), Extent::Unknown);
 }
 
 #[test]
@@ -335,6 +580,30 @@ fn indexed_loop_with_context_bound_is_exact() {
         run_extent(code, "checksum", 1, &[]),
         Extent::RuntimeParam { param: 2 }
     );
+}
+
+/// The robust SPHINCS+ `thash` shape: a bound computed by a call in the loop
+/// condition puts that call in the loop header, ahead of the test.
+#[test]
+fn indexed_loop_with_call_computed_bound_is_exact_under_context() {
+    let code = r#"
+        pub unsafe fn checksum(out: *mut u32, msg: *const u8, n: u32) {
+            let mut csum: u32 = 0;
+            let mut i: u32 = 0;
+            while i < n.wrapping_mul(16) {
+                csum = csum.wrapping_add(*msg.offset(i as isize) as u32);
+                i = i.wrapping_add(1);
+            }
+            *out = csum;
+        }
+        "#;
+    assert_eq!(
+        run_extent(code, "checksum", 1, &[(2, 2)]),
+        Extent::Const(32)
+    );
+    // Without the context the bound is neither a constant nor a direct
+    // parameter.
+    assert_eq!(run_extent(code, "checksum", 1, &[]), Extent::Unknown);
 }
 
 /// The fma_array shape: an indexed loop reading one element per iteration
