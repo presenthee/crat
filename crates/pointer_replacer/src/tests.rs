@@ -15890,3 +15890,107 @@ pub unsafe fn put(s: *mut State, v: u32) {
         &["cast_slice_mut"],
     );
 }
+
+const FAILED_GROUP_CODE: &str = r#"
+unsafe extern "C" {
+    fn memchr(s: *const core::ffi::c_void, c: i32, n: usize) -> *mut core::ffi::c_void;
+}
+pub unsafe fn find(mut buffer: *const i8, mut size: usize, mut target: i32) -> i32 {
+    let mut result: *mut core::ffi::c_void =
+        memchr(buffer as *const core::ffi::c_void, target, size);
+    if !result.is_null() {
+        return (result as *mut i8).offset_from(buffer) as i32;
+    }
+    -1
+}
+pub unsafe fn foo(mut p: *mut i32) -> i32 {
+    let mut q: *mut i32 = p.offset(3);
+    *p = 1;
+    *q = 3;
+    *q
+}
+"#;
+
+#[test]
+fn test_array_local_rewriter_keeps_other_groups_when_one_group_fails() {
+    let (s, changed) =
+        rewrite_array_local_provenance_with_config(FAILED_GROUP_CODE, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("let mut q_idx: isize = (3) as isize"), "{s}");
+    assert!(s.contains("*((p).offset(q_idx) as *mut i32) = 3"), "{s}");
+    assert!(s.contains("let mut result: *mut core::ffi::c_void"), "{s}");
+    assert!(!s.contains("result_idx"), "{s}");
+}
+
+#[test]
+fn test_array_local_candidates_mark_only_failed_group_unknown() {
+    let trial = rewrite_array_local_provenance_with_allowlist(
+        FAILED_GROUP_CODE,
+        None,
+        &crate::rewriter::profitability::LineageCatalog::default(),
+    );
+    assert_eq!(trial.candidates.len(), 2, "{trial:#?}");
+    assert_eq!(
+        trial
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.counts.unknown == 1)
+            .count(),
+        1,
+        "{trial:#?}"
+    );
+    assert_eq!(
+        trial
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.counts.eliminated == 1 && candidate.counts.unknown == 0)
+            .count(),
+        1,
+        "{trial:#?}"
+    );
+}
+
+#[test]
+fn test_array_local_trace_reports_dropped_group_once() {
+    use crate::rewriter::array_local_trace::{TraceDecision, TraceEvent, TraceStage, TraceSubject};
+
+    fn apply_events<'a>(events: &'a [TraceEvent], member: &str) -> Vec<&'a TraceEvent> {
+        events
+            .iter()
+            .filter(|e| {
+                e.stage == TraceStage::Apply
+                    && matches!(&e.subject, TraceSubject::Member(name) if name == member)
+            })
+            .collect()
+    }
+
+    let events = array_local_trace_events(FAILED_GROUP_CODE);
+    let result_events = apply_events(&events, "result");
+    assert_eq!(result_events.len(), 1, "{events:#?}");
+    assert_eq!(
+        result_events[0].decision,
+        TraceDecision::Dropped,
+        "{events:#?}"
+    );
+    assert!(result_events[0].reason.contains("memchr"), "{events:#?}");
+
+    // only the final round is traced: `q` has the same apply events as when
+    // `foo` is the only function.
+    let foo_only = array_local_trace_events(
+        r#"
+pub unsafe fn foo(mut p: *mut i32) -> i32 {
+    let mut q: *mut i32 = p.offset(3);
+    *p = 1;
+    *q = 3;
+    *q
+}
+"#,
+    );
+    assert!(!apply_events(&foo_only, "q").is_empty(), "{foo_only:#?}");
+    assert_eq!(
+        apply_events(&events, "q").len(),
+        apply_events(&foo_only, "q").len(),
+        "{events:#?}"
+    );
+}

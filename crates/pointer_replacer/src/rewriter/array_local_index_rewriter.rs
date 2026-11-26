@@ -632,27 +632,39 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
         trace,
     );
     retain_complete_groups(&mut plan, trace);
-    if plan.by_hir_id.is_empty() {
-        return (false, build_candidate_records(&plan), Vec::new());
-    }
+    // a group that fails in the apply step is dropped from the plan and the
+    // apply step runs again on a fresh copy, so the output is always the
+    // output of a plan whose groups all apply completely.
+    loop {
+        if plan.by_hir_id.is_empty() {
+            return (false, build_candidate_records(&plan), Vec::new());
+        }
 
-    let mut rewritten_krate = krate.clone();
-    let mut visitor = ArrayLocalIndexRewriteVisitor {
-        tcx: input.tcx,
-        ast_to_hir,
-        plan,
-        introduced_hir_ids: FxHashSet::default(),
-        changed: false,
-        trace,
-        provenance: Vec::new(),
-    };
-    visitor.visit_crate(&mut rewritten_krate);
-    if !visitor.groups_applied_completely() {
-        return (false, visitor.failed_application_records(), Vec::new());
+        let mut rewritten_krate = krate.clone();
+        // only the kept round's apply events reach the trace
+        let mut round_trace = trace.clone();
+        let mut visitor = ArrayLocalIndexRewriteVisitor {
+            tcx: input.tcx,
+            ast_to_hir,
+            plan: plan.clone(),
+            introduced_hir_ids: FxHashSet::default(),
+            changed: false,
+            trace: &mut round_trace,
+            provenance: Vec::new(),
+            apply_failures: FxHashMap::default(),
+        };
+        visitor.visit_crate(&mut rewritten_krate);
+        let failed = visitor.failed_groups();
+        if failed.is_empty() {
+            let candidates = build_candidate_records(&visitor.plan);
+            let (changed, provenance) = (visitor.changed, visitor.provenance);
+            *krate = rewritten_krate;
+            *trace = round_trace;
+            return (changed, candidates, provenance);
+        }
+        let apply_failures = visitor.apply_failures;
+        drop_failed_groups(&mut plan, &failed, &apply_failures, trace);
     }
-    let candidates = build_candidate_records(&visitor.plan);
-    *krate = rewritten_krate;
-    (visitor.changed, candidates, visitor.provenance)
 }
 
 #[cfg(test)]
@@ -1847,6 +1859,36 @@ fn retain_complete_groups(plan: &mut RewritePlan, trace: &mut RewriteTrace) {
         }
         plan.groups.remove(candidate);
         plan.group_origins.remove(candidate);
+    }
+    prune_orphan_base_cursors(plan);
+}
+
+fn drop_failed_groups(
+    plan: &mut RewritePlan,
+    failed: &[CandidateId],
+    apply_failures: &FxHashMap<HirId, String>,
+    trace: &mut RewriteTrace,
+) {
+    for candidate in failed {
+        for member in plan.groups.remove(candidate).unwrap_or_default() {
+            if let Some(rewrite) = plan.by_hir_id.remove(&member) {
+                trace.record(
+                    member.owner.def_id,
+                    TraceSubject::Member(rewrite.source_name),
+                    TraceStage::Apply,
+                    TraceDecision::Dropped,
+                    || match apply_failures.get(&member) {
+                        Some(init) => {
+                            format!("apply: group dropped; no index for initializer `{init}`")
+                        }
+                        None => "apply: group dropped; a member could not be rewritten".to_string(),
+                    },
+                );
+            }
+        }
+        plan.group_origins.remove(candidate);
+        plan.rejected_records
+            .push(unknown_candidate_record(candidate.clone()));
     }
     prune_orphan_base_cursors(plan);
 }
@@ -3815,28 +3857,23 @@ struct ArrayLocalIndexRewriteVisitor<'a, 'tcx> {
     trace: &'a mut RewriteTrace,
     // evaluation sidecar: one record per pointer `let` renamed to its index
     provenance: Vec<ProvenanceRecord>,
+    // trace only: the initializer of each member that got no index
+    apply_failures: FxHashMap<HirId, String>,
 }
 
 impl ArrayLocalIndexRewriteVisitor<'_, '_> {
-    fn groups_applied_completely(&self) -> bool {
-        self.plan.groups.values().all(|members| {
-            members.iter().all(|hir_id| {
-                self.plan.by_hir_id.contains_key(hir_id) && self.introduced_hir_ids.contains(hir_id)
+    fn failed_groups(&self) -> Vec<CandidateId> {
+        self.plan
+            .groups
+            .iter()
+            .filter(|(_, members)| {
+                !members.iter().all(|hir_id| {
+                    self.plan.by_hir_id.contains_key(hir_id)
+                        && self.introduced_hir_ids.contains(hir_id)
+                })
             })
-        })
-    }
-
-    fn failed_application_records(&self) -> Vec<ArrayLocalCandidateRecord> {
-        let mut records = self.plan.rejected_records.clone();
-        records.extend(
-            self.plan
-                .groups
-                .keys()
-                .cloned()
-                .map(unknown_candidate_record),
-        );
-        records.sort_by(|left, right| format!("{:?}", left.id).cmp(&format!("{:?}", right.id)));
-        records
+            .map(|(candidate, _)| candidate.clone())
+            .collect()
     }
 
     fn introduced_index_backed_rewrite(&self, hir_id: HirId) -> Option<&BindingRewrite> {
@@ -4033,6 +4070,10 @@ impl ArrayLocalIndexRewriteVisitor<'_, '_> {
             Derivation::Unsupported(_) => IndexExpr::Unsupported,
         };
         let Some(new_index_init) = index_init_expr(index, rewrite.nullable) else {
+            if self.trace.is_enabled() {
+                self.apply_failures
+                    .insert(hir_id, pprust::expr_to_string(init));
+            }
             self.trace.record(
                 hir_id.owner.def_id,
                 TraceSubject::Member(rewrite.source_name.clone()),
@@ -4233,6 +4274,10 @@ impl MutVisitor for ArrayLocalIndexRewriteVisitor<'_, '_> {
             Derivation::Unsupported(_) => IndexExpr::Unsupported,
         };
         let Some(new_init) = index_init_expr(index, rewrite.nullable) else {
+            if self.trace.is_enabled() {
+                self.apply_failures
+                    .insert(hir_id, pprust::expr_to_string(init));
+            }
             self.trace.record(
                 hir_id.owner.def_id,
                 TraceSubject::Member(rewrite.source_name.clone()),
