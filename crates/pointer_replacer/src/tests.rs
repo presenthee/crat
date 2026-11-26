@@ -7689,6 +7689,74 @@ pub unsafe extern "C" fn foo() -> libc::c_int {
     );
 }
 
+// ===== projected_expr tests: offset chain on an array base =====
+// `arr.as_ptr().offset(a).offset(b)` must become one slice start `a + b`.
+// One slice per offset, `[a..][b..]`, panics for a negative `b` even when
+// `a + b` is in bounds.
+
+/// The form the array-index rewrite emits for `*dest.offset(-1)`: a
+/// pointee-preserving cast sits between the two offsets.
+#[test]
+fn test_array_offset_chain_with_same_type_cast_folds() {
+    let code = r#"
+use ::libc;
+pub unsafe extern "C" fn foo(mut n: libc::c_int) -> libc::c_int {
+    let mut path: [libc::c_char; 16] = [0; 16];
+    let mut dest_idx: isize = n as isize;
+    return *((path).as_ptr().offset(dest_idx) as *mut libc::c_char)
+        .offset(-(1 as libc::c_int as isize)) as libc::c_int;
+}
+"#;
+    let (s, _) = rewrite_with_config(code, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    // the pretty-printer breaks lines inside the slice start
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded = "((dest_idx) as isize).wrapping_add((-(1 as libc::c_int as isize)) as isize)";
+    assert!(s.contains(folded), "{s}");
+    assert!(!s.contains("(-(1 as libc::c_int as isize)) as usize"), "{s}");
+    assert!(!s.contains("*mut"), "{s}");
+}
+
+/// The same chain as the target of a write and as a pointer value.
+#[test]
+fn test_array_offset_chain_folds_for_write_and_pointer_value() {
+    let code = r#"
+use ::libc;
+pub unsafe extern "C" fn foo(mut i: libc::c_int) -> libc::c_int {
+    let mut path: [libc::c_char; 16] = [0; 16];
+    *path.as_mut_ptr().offset(i as isize).offset(-(1 as libc::c_int as isize)) =
+        1 as libc::c_int as libc::c_char;
+    let mut r: *mut libc::c_char =
+        path.as_mut_ptr().offset(i as isize).offset(-(1 as libc::c_int as isize));
+    *r = 2 as libc::c_int as libc::c_char;
+    return path[0 as libc::c_int as usize] as libc::c_int;
+}
+"#;
+    let (s, _) = rewrite_with_config(code, &Config::default());
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    // the pretty-printer breaks lines inside the slice start
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded = "((i as isize) as isize).wrapping_add((-(1 as libc::c_int as isize)) as isize)";
+    assert_eq!(s.matches(folded).count(), 2, "{s}");
+    assert!(!s.contains("(-(1 as libc::c_int as isize)) as usize"), "{s}");
+}
+
+/// A single offset on an array base keeps its form.
+#[test]
+fn test_array_single_offset_is_unchanged() {
+    run_test(
+        r#"
+use ::libc;
+pub unsafe extern "C" fn foo(mut i: libc::c_int) -> libc::c_int {
+    let mut path: [libc::c_char; 16] = [0; 16];
+    return *path.as_mut_ptr().offset(i as isize) as libc::c_int;
+}
+"#,
+        &["(&(path))[(i as isize) as usize..]"],
+        &["wrapping_add"],
+    );
+}
+
 // ===== projected_expr tests: offset and cast projections on Slice base =====
 // When the RHS is `p.offset(n)` or `(p as *mut T).offset(n)` and p is Slice,
 // projected_expr transforms the projections before passing to the conversion

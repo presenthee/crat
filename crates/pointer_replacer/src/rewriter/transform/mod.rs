@@ -8184,7 +8184,22 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
             .or_else(|| unwrap_ptr_or_arr_from_mir_ty(pe.base_ty, self.tcx))
             .unwrap();
         let mut is_array = pe.base_ty.is_array();
+        // The offsets of the current run on a data container, with the state before the run.
+        // A run is a sequence of offsets with only pointee-preserving casts in between. It
+        // becomes one slice start: `[a..][b..]` panics for a negative `b` even when `a + b`
+        // is in bounds.
+        let mut offset_run: Option<(Expr, bool, bool, Vec<&Expr>)> = None;
         for proj in &pe.projs {
+            let continues_run = match proj {
+                PtrExprProj::Offset(_) => true,
+                PtrExprProj::Cast(ty) if !ty.is_usize() => {
+                    unwrap_ptr_from_mir_ty(*ty).is_some_and(|(to_ty, _)| to_ty == from_ty)
+                }
+                _ => false,
+            };
+            if !continues_run {
+                offset_run = None;
+            }
             match proj {
                 PtrExprProj::Offset(offset) => {
                     if is_raw {
@@ -8195,6 +8210,23 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                         );
                     } else if is_data_container || is_plain_slice {
                         // Base is a data container (Vec, array) — return a re-sliced expression.
+                        let mut offset_str = pprust::expr_to_string(offset);
+                        if is_data_container {
+                            let (run_base, run_is_array, run_is_plain_slice, mut offsets) =
+                                offset_run
+                                    .take()
+                                    .unwrap_or_else(|| (e.clone(), is_array, is_plain_slice, vec![]));
+                            offsets.push(*offset);
+                            if offsets.len() > 1 {
+                                e = run_base.clone();
+                                is_array = run_is_array;
+                                is_plain_slice = run_is_plain_slice;
+                                let combined = combined_offsets(&offsets, true).unwrap();
+                                offset_str = pprust::expr_to_string(&combined);
+                            }
+                            offset_run =
+                                Some((run_base, run_is_array, run_is_plain_slice, offsets));
+                        }
                         let mut base_str = pprust::expr_to_string(&e);
                         if is_plain_slice && !self.is_base_not_a_raw_ptr(pe) {
                             base_str = format!("&{}({base_str})", if m { "mut " } else { "" });
@@ -8204,15 +8236,11 @@ impl<'analysis, 'tcx> TransformVisitor<'analysis, 'tcx> {
                                 "(&{}({}))[({}) as usize..]",
                                 if current_mut { "mut " } else { "" },
                                 base_str,
-                                pprust::expr_to_string(offset),
+                                offset_str,
                             );
                             is_plain_slice = true;
                         } else {
-                            e = utils::expr!(
-                                "({})[({}) as usize..]",
-                                base_str,
-                                pprust::expr_to_string(offset),
-                            );
+                            e = utils::expr!("({})[({}) as usize..]", base_str, offset_str);
                         }
                     } else if is_mut_cursor_base {
                         if m {
