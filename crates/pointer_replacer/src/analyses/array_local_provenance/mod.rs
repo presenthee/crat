@@ -380,6 +380,8 @@ pub(crate) fn named_struct_field<'tcx>(
 pub struct RewriteSelectionContext<'a, 'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub points_to: &'a andersen::AnalysisResult,
+    /// anchor a heap or call-return base at a local (`derived-anchor`)
+    pub derived_anchor: bool,
 }
 
 // only used by the analysis test harness now; the rewriter pass calls
@@ -422,15 +424,15 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
     }
 
     for (base, classification) in &provenance.base_classifications {
-        if classification.admissibility != BaseAdmissibility::DirectlyRewriteable {
+        let direct_anchor = (classification.admissibility
+            == BaseAdmissibility::DirectlyRewriteable)
+            .then(|| base_local_of_base(base, provenance.slot_table()))
+            .flatten();
+        let derived = context.derived_anchor
+            && matches!(base, BaseId::HeapAlloc { .. } | BaseId::OpaqueReturn { .. });
+        if direct_anchor.is_none() && !derived {
             continue;
         }
-
-        let Some((base_local, base_slot_offset)) =
-            base_local_of_base(base, provenance.slot_table())
-        else {
-            continue;
-        };
 
         // collect all slots whose unique reachable base is this base
         let members: Vec<SlotIdx> = provenance
@@ -499,6 +501,11 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
         if !has_conflict {
             continue;
         }
+        let Some((base_local, base_slot_offset)) = direct_anchor
+            .or_else(|| derived_anchor(base, &members, &local_name, body, context.tcx, provenance))
+        else {
+            continue;
+        };
         if !member_pointer_elements_match_base_element(
             body,
             context.tcx,
@@ -749,6 +756,60 @@ fn sequence_element_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     }
 }
 
+/// the member that every other named member of `base` is reached through
+/// (a whole raw-pointer local with a source name)
+fn derived_anchor<'tcx>(
+    base: &BaseId,
+    members: &[SlotIdx],
+    local_name: &FxHashMap<Local, &str>,
+    body: &Body<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    provenance: &ArrayLocalProvenance,
+) -> Option<(Local, usize)> {
+    let slot_infos = &provenance.slot_table().slot_infos;
+    let named: FxHashSet<SlotIdx> = members
+        .iter()
+        .copied()
+        .filter(|slot| local_name.contains_key(&slot_infos[*slot].root))
+        .collect();
+    let anchor = members.iter().copied().find(|slot| {
+        let info = &slot_infos[*slot];
+        named.contains(slot)
+            && info.path.is_empty()
+            && matches!(
+                slot_ty(body, tcx, info).map(Ty::kind),
+                Some(ty::TyKind::RawPtr(..))
+            )
+            && !reaches_named_member_without(base, *slot, &named, provenance.graph())
+    })?;
+    Some((slot_infos[anchor].root, 0))
+}
+
+/// true if a member in `named` other than `anchor` is reachable from `base`
+/// on a path that does not pass through `anchor`
+fn reaches_named_member_without(
+    base: &BaseId,
+    anchor: SlotIdx,
+    named: &FxHashSet<SlotIdx>,
+    graph: &PointerFlowGraph,
+) -> bool {
+    let anchor = PfgNode::Slot(anchor);
+    let mut seen: FxHashSet<PfgNode> = FxHashSet::default();
+    let mut stack = vec![PfgNode::Base(base.clone())];
+    while let Some(node) = stack.pop() {
+        if node == anchor || !seen.insert(node.clone()) {
+            continue;
+        }
+        if node.as_slot().is_some_and(|slot| named.contains(&slot)) {
+            return true;
+        }
+        if let Some(successors) = graph.edges.get(&node) {
+            stack.extend(successors.iter().map(|(successor, _)| successor.clone()));
+        }
+    }
+    false
+}
+
 fn compute_live_after_by_location<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
@@ -837,8 +898,66 @@ fn is_base_stable_for_selection(
             member_roots,
             context,
         ),
+        // reached only with a derived anchor
+        BaseId::HeapAlloc { .. } | BaseId::OpaqueReturn { .. } => {
+            let slot = context
+                .provenance
+                .slot_table()
+                .local_slots(base_local)
+                .start
+                + base_slot_offset;
+            match is_param_base_stable_for_selection(
+                base,
+                base_local,
+                slot,
+                members,
+                member_roots,
+                context,
+            ) {
+                // an index-tracked anchor may hold a fresh object per iteration
+                stability @ (SelectionStability::Stable
+                | SelectionStability::PreservedAcrossCalls {
+                    index_tracked: false,
+                    ..
+                }) if !anchor_dies_before_member(base_local, members, member_roots, context) => {
+                    stability
+                }
+                _ => SelectionStability::Unstable,
+            }
+        }
         _ => SelectionStability::Unstable,
     }
+}
+
+/// true if the anchor local goes out of scope while a dependent member is live
+fn anchor_dies_before_member(
+    base_local: Local,
+    members: &[SlotIdx],
+    member_roots: &FxHashSet<Local>,
+    context: &BaseStabilityContext<'_, '_>,
+) -> bool {
+    let dependents = dependent_member_locals(members, member_roots, context.provenance, base_local);
+    context
+        .body
+        .basic_blocks
+        .iter_enumerated()
+        .any(|(block, data)| {
+            data.statements
+                .iter()
+                .enumerate()
+                .any(|(statement_index, statement)| {
+                    matches!(statement.kind, StatementKind::StorageDead(local) if local == base_local)
+                        && context
+                            .live_after
+                            .get(&Location {
+                                block,
+                                statement_index,
+                            })
+                            .is_some_and(|live| {
+                                dependents.iter().any(|local| live.contains(*local))
+                            })
+                })
+        })
 }
 
 fn preserved_base_call<'tcx>(

@@ -536,6 +536,7 @@ pub(crate) fn apply_array_local_index_rewrite<'tcx>(
     points_to: &andersen::AnalysisResult,
     ast_to_hir: &AstToHir,
     c_exposed_fns: &FxHashSet<String>,
+    derived_anchor: bool,
 ) -> bool {
     apply_array_local_index_rewrite_with_allowlist(
         krate,
@@ -546,6 +547,7 @@ pub(crate) fn apply_array_local_index_rewrite<'tcx>(
         points_to,
         ast_to_hir,
         c_exposed_fns,
+        derived_anchor,
         None,
         &LineageCatalog::default(),
     )
@@ -562,6 +564,7 @@ pub(crate) fn apply_array_local_index_rewrite_with_allowlist<'tcx>(
     points_to: &andersen::AnalysisResult,
     ast_to_hir: &AstToHir,
     c_exposed_fns: &FxHashSet<String>,
+    derived_anchor: bool,
     accepted: Option<&FxHashSet<CandidateId>>,
     lineage: &LineageCatalog,
 ) -> ArrayLocalRewriteResult {
@@ -575,6 +578,7 @@ pub(crate) fn apply_array_local_index_rewrite_with_allowlist<'tcx>(
         points_to,
         ast_to_hir,
         c_exposed_fns,
+        derived_anchor,
         accepted,
         lineage,
         &mut trace,
@@ -603,6 +607,7 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
     points_to: &andersen::AnalysisResult,
     ast_to_hir: &AstToHir,
     c_exposed_fns: &FxHashSet<String>,
+    derived_anchor: bool,
     accepted: Option<&FxHashSet<CandidateId>>,
     lineage: &LineageCatalog,
     trace: &mut RewriteTrace,
@@ -616,6 +621,7 @@ fn apply_array_local_index_rewrite_inner<'tcx>(
         mutability_result,
         nullity_result,
         points_to,
+        derived_anchor,
         accepted,
         lineage,
         origin_reporter.as_mut(),
@@ -678,6 +684,7 @@ pub(crate) fn apply_array_local_index_rewrite_traced<'tcx>(
     points_to: &andersen::AnalysisResult,
     ast_to_hir: &AstToHir,
     c_exposed_fns: &FxHashSet<String>,
+    derived_anchor: bool,
     enabled: bool,
 ) -> (
     Vec<crate::rewriter::array_local_trace::TraceEvent>,
@@ -693,6 +700,7 @@ pub(crate) fn apply_array_local_index_rewrite_traced<'tcx>(
         points_to,
         ast_to_hir,
         c_exposed_fns,
+        derived_anchor,
         None,
         &LineageCatalog::default(),
         &mut trace,
@@ -771,6 +779,7 @@ fn build_rewrite_plan<'tcx>(
     mutability_result: &MutabilityResult,
     nullity_result: &analyses::nullity::NullityResult,
     points_to: &andersen::AnalysisResult,
+    derived_anchor: bool,
     accepted: Option<&FxHashSet<CandidateId>>,
     lineage: &LineageCatalog,
     mut origin_reporter: Option<&mut AnonymousOriginReporter>,
@@ -793,6 +802,7 @@ fn build_rewrite_plan<'tcx>(
             RewriteSelectionContext {
                 tcx: input.tcx,
                 points_to,
+                derived_anchor,
             },
         );
         // gated so no labels are built on the default, disabled path.

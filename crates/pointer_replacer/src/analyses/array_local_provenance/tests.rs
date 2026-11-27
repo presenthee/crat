@@ -246,6 +246,7 @@ fn run_rewrite_groups_with_points_to(
             let context = super::RewriteSelectionContext {
                 tcx,
                 points_to: &points_to,
+                derived_anchor: true,
             };
             let statuses = match mode {
                 RewriteGroupFactMode::ReadyOnly => {
@@ -3149,4 +3150,142 @@ fn operand_base_of_operand_matches_place_and_rejects_constants() {
         },
     )
     .unwrap();
+}
+
+fn derived_anchor_groups(name: &str, body: &str) -> Vec<RewriteGroupFacts> {
+    let code = format!(
+        r#"
+        unsafe extern "C" {{
+            fn malloc(n: usize) -> *mut core::ffi::c_void;
+            fn make(n: usize) -> *mut i32;
+        }}
+        {body}
+        "#
+    );
+    run_rewrite_groups_with_points_to(RewriteGroupFactMode::Detailed, &code)
+        .remove(name)
+        .unwrap_or_default()
+}
+
+#[test]
+fn classify_rewrite_groups_anchors_heap_base_at_local() {
+    let groups = derived_anchor_groups(
+        "heap",
+        r#"
+        pub unsafe fn heap(mut n: usize) -> *mut i32 {
+            let mut dest: *mut i32 = malloc(n.wrapping_mul(4)) as *mut i32;
+            let mut p: *mut i32 = dest;
+            let mut i: usize = 0;
+            while i < n {
+                *p = i as i32;
+                p = p.offset(1);
+                i = i.wrapping_add(1);
+            }
+            dest
+        }
+        "#,
+    );
+    assert_eq!(groups.len(), 1, "{groups:#?}");
+    let group = &groups[0];
+    assert!(
+        matches!(group.base, BaseId::HeapAlloc { .. })
+            && group.kind == "ready"
+            && group.base_name.as_deref() == Some("dest")
+            && group.member_names.contains("p")
+            && !group.index_tracked,
+        "{groups:#?}"
+    );
+}
+
+#[test]
+fn classify_rewrite_groups_anchors_call_return_base_at_local() {
+    let groups = derived_anchor_groups(
+        "callret",
+        r#"
+        pub unsafe fn callret(mut n: usize) -> *mut i32 {
+            let mut dest: *mut i32 = make(n);
+            let mut p: *mut i32 = dest;
+            let mut i: usize = 0;
+            while i < n {
+                *p = i as i32;
+                p = p.offset(1);
+                i = i.wrapping_add(1);
+            }
+            dest
+        }
+        "#,
+    );
+    assert_eq!(groups.len(), 1, "{groups:#?}");
+    let group = &groups[0];
+    assert!(
+        matches!(group.base, BaseId::OpaqueReturn { .. })
+            && group.kind == "ready"
+            && group.base_name.as_deref() == Some("dest")
+            && group.member_names.contains("p")
+            && !group.index_tracked,
+        "{groups:#?}"
+    );
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_anchor_dead_before_member() {
+    let groups = derived_anchor_groups(
+        "storage_dead",
+        r#"
+        pub unsafe fn storage_dead(mut n: usize) -> i32 {
+            let mut p: *mut i32 = core::ptr::null_mut();
+            {
+                let mut dest: *mut i32 = malloc(n.wrapping_mul(4)) as *mut i32;
+                p = dest.offset(1);
+                *dest = 1;
+                *p = 2;
+            }
+            *p
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_index_tracked_derived_anchor() {
+    let groups = derived_anchor_groups(
+        "in_loop",
+        r#"
+        pub unsafe fn in_loop(mut n: usize) -> i32 {
+            let mut item: *mut i32 = core::ptr::null_mut();
+            let mut head: *mut i32 = core::ptr::null_mut();
+            let mut i: usize = 0;
+            while i < n {
+                item = malloc(4) as *mut i32;
+                if head.is_null() {
+                    head = item;
+                }
+                *item = i as i32;
+                i = i.wrapping_add(1);
+            }
+            *head
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_local_with_two_allocations() {
+    let groups = derived_anchor_groups(
+        "two_allocs",
+        r#"
+        pub unsafe fn two_allocs(mut n: usize) -> i32 {
+            let mut dest: *mut i32 = malloc(n) as *mut i32;
+            let mut p: *mut i32 = dest;
+            *p = 1;
+            dest = malloc(n.wrapping_mul(2)) as *mut i32;
+            p = dest.offset(1);
+            *p = 2;
+            *dest
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
 }

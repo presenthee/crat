@@ -625,6 +625,7 @@ pub fn rewrite_array_local_provenance(config: &Config, tcx: TyCtxt<'_>) -> (Stri
         &points_to,
         &ast_to_hir,
         &config.c_exposed_fns,
+        !config.is_disabled("derived-anchor"),
     );
 
     (pprust::crate_to_string_for_macros(&krate), changed)
@@ -677,6 +678,7 @@ pub(crate) fn rewrite_array_local_provenance_with_allowlist(
         &points_to,
         &ast_to_hir,
         &config.c_exposed_fns,
+        !config.is_disabled("derived-anchor"),
         accepted,
         lineage,
     )
@@ -1293,6 +1295,7 @@ pub(crate) fn rewrite_array_local_provenance_trace(
         &points_to,
         &ast_to_hir,
         &config.c_exposed_fns,
+        !config.is_disabled("derived-anchor"),
         enabled,
     );
     (

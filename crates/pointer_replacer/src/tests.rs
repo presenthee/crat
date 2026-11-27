@@ -16062,3 +16062,73 @@ pub unsafe fn foo(mut p: *mut i32) -> i32 {
         "{events:#?}"
     );
 }
+
+const HEAP_ANCHOR_CODE: &str = r#"
+unsafe extern "C" {
+    fn malloc(n: usize) -> *mut core::ffi::c_void;
+}
+pub unsafe fn heap(mut n: usize) -> *mut i32 {
+    let mut dest: *mut i32 = malloc(n.wrapping_mul(4)) as *mut i32;
+    let mut p: *mut i32 = dest;
+    let mut i: usize = 0;
+    while i < n {
+        *p = i as i32;
+        p = p.offset(1);
+        i = i.wrapping_add(1);
+    }
+    dest
+}
+"#;
+
+#[test]
+fn test_array_local_rewriter_indexes_member_of_heap_anchor() {
+    let (s, changed) =
+        rewrite_array_local_provenance_with_config(HEAP_ANCHOR_CODE, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("let mut dest: *mut i32 ="), "{s}");
+    assert!(s.contains("let mut p_idx: isize = 0isize;"), "{s}");
+    assert!(
+        s.contains("*((dest).offset(p_idx) as *mut i32) = i as i32;"),
+        "{s}"
+    );
+}
+
+#[test]
+fn test_array_local_rewriter_indexes_member_of_call_return_anchor() {
+    let code = r#"
+unsafe extern "C" {
+    fn make(n: usize) -> *mut i32;
+}
+pub unsafe fn callret(mut n: usize) -> *mut i32 {
+    let mut dest: *mut i32 = make(n);
+    let mut p: *mut i32 = dest;
+    let mut i: usize = 0;
+    while i < n {
+        *p = i as i32;
+        p = p.offset(1);
+        i = i.wrapping_add(1);
+    }
+    dest
+}
+"#;
+    let (s, changed) = rewrite_array_local_provenance_with_config(code, &Config::default());
+    assert!(changed, "{s}");
+    ::utils::compilation::run_compiler_on_str(&s, ::utils::type_check).expect(&s);
+    assert!(s.contains("let mut dest: *mut i32 = make(n);"), "{s}");
+    assert!(s.contains("let mut p_idx: isize = 0isize;"), "{s}");
+    assert!(
+        s.contains("*((dest).offset(p_idx) as *mut i32) = i as i32;"),
+        "{s}"
+    );
+}
+
+#[test]
+fn test_array_local_rewriter_derived_anchor_can_be_disabled() {
+    let (s, changed) = rewrite_array_local_provenance_with_config(
+        HEAP_ANCHOR_CODE,
+        &disabled(&["derived-anchor"]),
+    );
+    assert!(!changed, "{s}");
+    assert!(!s.contains("p_idx"), "{s}");
+}
