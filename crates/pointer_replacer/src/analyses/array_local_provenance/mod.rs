@@ -98,7 +98,9 @@ pub struct RewriteGroup {
     pub base_local: Local,
     /// offset of the base slot within `base_local`'s qualifier slice.
     pub base_slot_offset: usize,
-    /// all `SlotIdx`s across any local whose unique reachable base is `base`.
+    /// the `SlotIdx`s across any local that the anchor dominates, and the
+    /// anchor slot itself when the anchor is a slot; their unique reachable
+    /// base is `base`.
     pub members: Vec<SlotIdx>,
     /// true when the base slot is written via direct (trackable) assignments only
     /// while members are live; the rewriter must use index-tracking for this group.
@@ -423,32 +425,50 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
         }
     }
 
-    for (base, classification) in &provenance.base_classifications {
-        let direct_anchor = (classification.admissibility
-            == BaseAdmissibility::DirectlyRewriteable)
-            .then(|| base_local_of_base(base, provenance.slot_table()))
-            .flatten();
-        let derived = context.derived_anchor
-            && matches!(base, BaseId::HeapAlloc { .. } | BaseId::OpaqueReturn { .. });
-        if direct_anchor.is_none() && !derived {
-            continue;
-        }
+    let slot_table = provenance.slot_table();
+    let flow = provenance.provenance();
+    // anchor candidates, each with its dominated set (sorted)
+    let mut candidates = anchor_candidates(
+        provenance,
+        body,
+        context.tcx,
+        &local_name,
+        context.derived_anchor,
+    );
+    candidates
+        .retain(|(anchor, dominated)| anchor_policy(anchor, dominated, &local_name, provenance));
+    // topmost: a slot anchor inside another candidate's dominated set is dropped
+    let dominated_slots: FxHashSet<SlotIdx> = candidates
+        .iter()
+        .flat_map(|(_, dominated)| dominated.iter().copied())
+        .collect();
+    candidates.retain(
+        |(anchor, _)| !matches!(anchor, Anchor::Slot(slot) if dominated_slots.contains(slot)),
+    );
 
-        // collect all slots whose unique reachable base is this base
-        let members: Vec<SlotIdx> = provenance
-            .slot_table()
-            .slot_infos
-            .iter()
-            .enumerate()
-            .filter_map(|(slot_idx, _)| {
-                let node = PfgNode::Slot(slot_idx);
-                if provenance.provenance().unique_non_null_base(&node).as_ref() == Some(base) {
-                    Some(slot_idx)
-                } else {
-                    None
-                }
-            })
-            .collect();
+    for (anchor, dominated) in candidates {
+        let (base, (base_local, base_slot_offset), members) = match &anchor {
+            Anchor::Base(base) => {
+                let place = base_local_of_base(base, slot_table).unwrap();
+                (base.clone(), place, dominated)
+            }
+            Anchor::Slot(slot) => {
+                // P2 gives the one base. A policy without P2 has to say which base
+                // a group records (m2-spec 11, B2).
+                let base = flow
+                    .unique_non_null_base(&PfgNode::Slot(*slot))
+                    .expect("anchor policy P2");
+                let root = slot_table.slot_infos[*slot].root;
+                let mut members = dominated;
+                members.push(*slot);
+                members.sort_unstable();
+                (
+                    base,
+                    (root, *slot - slot_table.local_slots(root).start),
+                    members,
+                )
+            }
+        };
         // condition 3: either ≥ 2 distinct mutable pointer source-variable identities,
         // or ≥ 1 mutable AND ≥ 1 immutable — lets *const aliases participate.
         // additionally, those qualifying members must be simultaneously live at some
@@ -501,11 +521,6 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
         if !has_conflict {
             continue;
         }
-        let Some((base_local, base_slot_offset)) = direct_anchor
-            .or_else(|| derived_anchor(base, &members, &local_name, body, context.tcx, provenance))
-        else {
-            continue;
-        };
         if !member_pointer_elements_match_base_element(
             body,
             context.tcx,
@@ -528,14 +543,24 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
             tcx: context.tcx,
             points_to: context.points_to,
         };
-        let stability = is_base_stable_for_selection(
-            base,
-            base_local,
-            base_slot_offset,
-            &members,
-            &member_roots,
-            &stability_context,
-        );
+        let stability = match anchor {
+            Anchor::Base(_) => is_base_stable_for_selection(
+                &base,
+                base_local,
+                base_slot_offset,
+                &members,
+                &member_roots,
+                &stability_context,
+            ),
+            Anchor::Slot(_) => slot_anchor_stability(
+                &base,
+                base_local,
+                base_slot_offset,
+                &members,
+                &member_roots,
+                &stability_context,
+            ),
+        };
         let (index_tracked, preserved_calls) = match stability {
             SelectionStability::Stable => (false, vec![]),
             SelectionStability::IndexTracked => (true, vec![]),
@@ -547,7 +572,7 @@ pub(crate) fn classify_rewrite_groups<'a, 'tcx>(
         };
 
         let group = RewriteGroup {
-            base: base.clone(),
+            base,
             base_local,
             base_slot_offset,
             members,
@@ -756,58 +781,130 @@ fn sequence_element_ty<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     }
 }
 
-/// the member that every other named member of `base` is reached through
-/// (a whole raw-pointer local with a source name)
-fn derived_anchor<'tcx>(
-    base: &BaseId,
-    members: &[SlotIdx],
-    local_name: &FxHashMap<Local, &str>,
-    body: &Body<'tcx>,
-    tcx: TyCtxt<'tcx>,
-    provenance: &ArrayLocalProvenance,
-) -> Option<(Local, usize)> {
-    let slot_infos = &provenance.slot_table().slot_infos;
-    let named: FxHashSet<SlotIdx> = members
-        .iter()
-        .copied()
-        .filter(|slot| local_name.contains_key(&slot_infos[*slot].root))
-        .collect();
-    let anchor = members.iter().copied().find(|slot| {
-        let info = &slot_infos[*slot];
-        named.contains(slot)
-            && info.path.is_empty()
-            && matches!(
-                slot_ty(body, tcx, info).map(Ty::kind),
-                Some(ty::TyKind::RawPtr(..))
-            )
-            && !reaches_named_member_without(base, *slot, &named, provenance.graph())
-    })?;
-    Some((slot_infos[anchor].root, 0))
+/// m2-spec 3.4: what the members of a group are derived from
+enum Anchor {
+    /// a base with a place: a parameter, an array or scalar local, a borrowed place
+    Base(BaseId),
+    /// a nameable slot
+    Slot(SlotIdx),
 }
 
-/// true if a member in `named` other than `anchor` is reachable from `base`
-/// on a path that does not pass through `anchor`
-fn reaches_named_member_without(
-    base: &BaseId,
-    anchor: SlotIdx,
-    named: &FxHashSet<SlotIdx>,
-    graph: &PointerFlowGraph,
-) -> bool {
-    let anchor = PfgNode::Slot(anchor);
-    let mut seen: FxHashSet<PfgNode> = FxHashSet::default();
-    let mut stack = vec![PfgNode::Base(base.clone())];
-    while let Some(node) = stack.pop() {
-        if node == anchor || !seen.insert(node.clone()) {
-            continue;
+/// m2-spec 3.4 and 4.2, steps 1-4: the anchor candidates that dominate at
+/// least one slot, each with its dominated set (sorted); base anchors first
+fn anchor_candidates<'tcx>(
+    provenance: &ArrayLocalProvenance,
+    body: &Body<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    local_name: &FxHashMap<Local, &str>,
+    slot_anchors: bool,
+) -> Vec<(Anchor, Vec<SlotIdx>)> {
+    let graph = provenance.graph();
+    let slot_table = provenance.slot_table();
+    // the nodes reachable from the non-null bases without entering `removed`
+    let reachable = |removed: Option<&PfgNode>| -> FxHashSet<PfgNode> {
+        let mut seen: FxHashSet<PfgNode> = FxHashSet::default();
+        let mut stack: Vec<PfgNode> = graph
+            .bases
+            .iter()
+            .filter(|base| {
+                !matches!(
+                    base,
+                    BaseId::Unknown {
+                        reason: UnknownReason::NullLike,
+                        ..
+                    }
+                )
+            })
+            .map(|base| PfgNode::Base(base.clone()))
+            .collect();
+        while let Some(node) = stack.pop() {
+            if Some(&node) == removed || !seen.insert(node.clone()) {
+                continue;
+            }
+            if let Some(successors) = graph.edges.get(&node) {
+                stack.extend(successors.iter().map(|(successor, _)| successor.clone()));
+            }
         }
-        if node.as_slot().is_some_and(|slot| named.contains(&slot)) {
-            return true;
-        }
-        if let Some(successors) = graph.edges.get(&node) {
-            stack.extend(successors.iter().map(|(successor, _)| successor.clone()));
+        seen
+    };
+    let all = reachable(None);
+    // the slots that are not reachable any more without `node`, sorted
+    let dominated = |node: &PfgNode| -> Vec<SlotIdx> {
+        let without = reachable(Some(node));
+        let mut slots: Vec<SlotIdx> = all
+            .iter()
+            .filter(|other| *other != node && !without.contains(*other))
+            .filter_map(PfgNode::as_slot)
+            .collect();
+        slots.sort_unstable();
+        slots
+    };
+
+    let mut candidates = vec![];
+    for base in provenance.base_classifications.keys() {
+        if base_local_of_base(base, slot_table).is_some() {
+            let node = PfgNode::Base(base.clone());
+            candidates.push((Anchor::Base(base.clone()), dominated(&node)));
         }
     }
-    false
+    if slot_anchors {
+        for (slot, info) in slot_table.slot_infos.iter().enumerate() {
+            let node = PfgNode::Slot(slot);
+            // a nameable slot that is reached and has an outgoing edge
+            if local_name.contains_key(&info.root)
+                && !info.path.contains(&SlotPathElem::Element)
+                && matches!(
+                    slot_ty(body, tcx, info).map(Ty::kind),
+                    Some(ty::TyKind::RawPtr(..))
+                )
+                && all.contains(&node)
+                && graph.edges.contains_key(&node)
+            {
+                candidates.push((Anchor::Slot(slot), dominated(&node)));
+            }
+        }
+    }
+    candidates.retain(|(_, dominated)| !dominated.is_empty());
+    candidates
+}
+
+/// m2-spec 3.3 and 3.4, the anchor policy: may `anchor` be the anchor of a group?
+/// today PB for a base and P1–P4 for a slot; P1–P4 accept the anchors that M1 chose
+fn anchor_policy(
+    anchor: &Anchor,
+    dominated: &[SlotIdx],
+    local_name: &FxHashMap<Local, &str>,
+    provenance: &ArrayLocalProvenance,
+) -> bool {
+    let slot = match anchor {
+        // PB: the base is one that can be rewritten in place
+        Anchor::Base(base) => {
+            return provenance.base_classifications[base].admissibility
+                == BaseAdmissibility::DirectlyRewriteable;
+        }
+        Anchor::Slot(slot) => *slot,
+    };
+    let slot_infos = &provenance.slot_table().slot_infos;
+    let flow = provenance.provenance();
+    // P1: a whole local
+    if !slot_infos[slot].path.is_empty() {
+        return false;
+    }
+    // P2: one non-null base
+    let Some(base) = flow.unique_non_null_base(&PfgNode::Slot(slot)) else {
+        return false;
+    };
+    // P3: the base is a heap allocation or a call's return value
+    if !matches!(base, BaseId::HeapAlloc { .. } | BaseId::OpaqueReturn { .. }) {
+        return false;
+    }
+    // P4: every other slot of that base with a named root local is dominated
+    slot_infos.iter().enumerate().all(|(other, info)| {
+        other == slot
+            || !local_name.contains_key(&info.root)
+            || flow.unique_non_null_base(&PfgNode::Slot(other)).as_ref() != Some(&base)
+            || dominated.binary_search(&other).is_ok()
+    })
 }
 
 fn compute_live_after_by_location<'tcx>(
@@ -898,33 +995,34 @@ fn is_base_stable_for_selection(
             member_roots,
             context,
         ),
-        // reached only with a derived anchor
-        BaseId::HeapAlloc { .. } | BaseId::OpaqueReturn { .. } => {
-            let slot = context
-                .provenance
-                .slot_table()
-                .local_slots(base_local)
-                .start
-                + base_slot_offset;
-            match is_param_base_stable_for_selection(
-                base,
-                base_local,
-                slot,
-                members,
-                member_roots,
-                context,
-            ) {
-                // an index-tracked anchor may hold a fresh object per iteration
-                stability @ (SelectionStability::Stable
-                | SelectionStability::PreservedAcrossCalls {
-                    index_tracked: false,
-                    ..
-                }) if !anchor_dies_before_member(base_local, members, member_roots, context) => {
-                    stability
-                }
-                _ => SelectionStability::Unstable,
-            }
-        }
+        _ => SelectionStability::Unstable,
+    }
+}
+
+/// the anchor slot is not written while a dependent member is live, and the
+/// anchor local does not die before one; index-tracked groups are rejected
+fn slot_anchor_stability(
+    base: &BaseId,
+    base_local: Local,
+    base_slot_offset: usize,
+    members: &[SlotIdx],
+    member_roots: &FxHashSet<Local>,
+    context: &BaseStabilityContext<'_, '_>,
+) -> SelectionStability {
+    let slot = context
+        .provenance
+        .slot_table()
+        .local_slots(base_local)
+        .start
+        + base_slot_offset;
+    match is_param_base_stable_for_selection(base, base_local, slot, members, member_roots, context)
+    {
+        // an index-tracked anchor may hold a fresh object per iteration
+        stability @ (SelectionStability::Stable
+        | SelectionStability::PreservedAcrossCalls {
+            index_tracked: false,
+            ..
+        }) if !anchor_dies_before_member(base_local, members, member_roots, context) => stability,
         _ => SelectionStability::Unstable,
     }
 }

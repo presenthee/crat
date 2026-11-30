@@ -3289,3 +3289,136 @@ fn classify_rewrite_groups_rejects_local_with_two_allocations() {
     );
     assert!(groups.is_empty(), "{groups:#?}");
 }
+
+#[test]
+fn classify_rewrite_groups_rejects_anchor_with_several_bases() {
+    let groups = derived_anchor_groups(
+        "several_bases",
+        r#"
+        pub unsafe fn several_bases(mut buf: *mut i32, mut n: usize) -> *mut i32 {
+            let mut out: *mut i32 = if buf.is_null() {
+                malloc(n.wrapping_mul(4)) as *mut i32
+            } else {
+                buf
+            };
+            let mut p: *mut i32 = out;
+            let mut i: usize = 0;
+            while i < n {
+                *p = i as i32;
+                p = p.offset(1);
+                i = i.wrapping_add(1);
+            }
+            out
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_field_anchor() {
+    let groups = derived_anchor_groups(
+        "field_anchor",
+        r#"
+        unsafe extern "C" {
+            fn make_buf(n: usize) -> *mut Buf;
+        }
+        #[repr(C)]
+        pub struct Buf {
+            pub data: *mut i32,
+            pub len: usize,
+        }
+        pub unsafe fn field_anchor(mut n: usize) -> *mut Buf {
+            let mut r: *mut Buf = make_buf(n);
+            let mut dst: *mut i32 = (*r).data;
+            let mut end: *mut i32 = dst.offset(n as isize);
+            while dst < end {
+                *dst = 0;
+                dst = dst.offset(1);
+            }
+            r
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_anchor_with_unknown_base() {
+    let groups = derived_anchor_groups(
+        "unknown_base",
+        r#"
+        unsafe extern "C" {
+            fn fill(out: *mut *mut i32);
+        }
+        pub unsafe fn unknown_base(mut n: usize) -> i32 {
+            let mut v: *mut i32 = core::ptr::null_mut();
+            fill(&mut v);
+            let mut p: *mut i32 = v;
+            let mut i: usize = 0;
+            while i < n {
+                *p = i as i32;
+                p = p.offset(1);
+                i = i.wrapping_add(1);
+            }
+            *v
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_rejects_anchor_over_part_of_base() {
+    let groups = derived_anchor_groups(
+        "partial",
+        r#"
+        #[repr(C)]
+        pub struct Buf {
+            pub data: *mut i32,
+            pub len: usize,
+        }
+        pub unsafe fn partial(mut n: usize) -> i32 {
+            let mut st: Buf = Buf { data: core::ptr::null_mut(), len: n };
+            st.data = malloc(n.wrapping_mul(4)) as *mut i32;
+            let mut p: *mut i32 = st.data;
+            let mut q: *mut i32 = p;
+            let mut i: usize = 0;
+            while i < n {
+                *q = i as i32;
+                q = q.offset(1);
+                i = i.wrapping_add(1);
+            }
+            *p
+        }
+        "#,
+    );
+    assert!(groups.is_empty(), "{groups:#?}");
+}
+
+#[test]
+fn classify_rewrite_groups_keeps_one_group_for_parameter_base() {
+    let groups = derived_anchor_groups(
+        "param_base",
+        r#"
+        pub unsafe fn param_base(mut a: *mut i32, mut n: usize) -> i32 {
+            let mut p: *mut i32 = a;
+            let mut i: usize = 0;
+            while i < n {
+                *p = i as i32;
+                p = p.offset(1);
+                i = i.wrapping_add(1);
+            }
+            *a
+        }
+        "#,
+    );
+    assert_eq!(groups.len(), 1, "{groups:#?}");
+    let group = &groups[0];
+    assert!(
+        matches!(group.base, BaseId::Param { .. })
+            && group.base_name.as_deref() == Some("a")
+            && group.member_names.contains("p"),
+        "{groups:#?}"
+    );
+}
